@@ -13,8 +13,10 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import create_async_engine
 
 ROOT = Path(__file__).resolve().parents[1]
-# 与 esp32-photo 共用的百炼定制音色，新设备默认使用
+# 与 esp32-photo 共用的百炼定制音色，Client1 默认使用
 VOICE = "cosyvoice-v3.5-flash-bailian-2ef3c8cc28094612a475b21028b762f7"
+# 本地离线合成、不需要令牌的 Piper 音色，Client2 默认使用
+FREE_VOICE = "piper:zh_CN-huayan-medium"
 
 
 def now():
@@ -110,7 +112,7 @@ class Storage:
             "",
             "你是温柔放松的陪伴助手" if comp else "你是简洁可靠的个人助手",
             os.getenv("MODEL") or "deepseek-v4.1-flash",
-            VOICE,
+            VOICE if comp else FREE_VOICE,
             "",
             45,
             3 if comp else 4,

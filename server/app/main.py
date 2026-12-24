@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from .auth import COOKIE, SESSION_TTL, Auth, page
 from .cloud import Cloud
 from .hub import IDLE, LABELS, UPDATE, Hub
-from .storage import ROOT, VOICE, Storage, digest, now, require
+from .storage import FREE_VOICE, ROOT, VOICE, Storage, digest, now, require
 
 
 def create(path, auth=None, cloud=None):
@@ -233,6 +233,7 @@ def create(path, auth=None, cloud=None):
                     x
                     for x in [
                         VOICE,
+                        FREE_VOICE,
                         *os.getenv("EXTRA_VOICES", "").split(","),
                         *(d["voice"] for d in devices),
                     ]

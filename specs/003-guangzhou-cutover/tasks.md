@@ -26,3 +26,7 @@ T001 → T002 → T003 → T004 → T005。停服后的身份快照同时满足�
 - 公网管理页及 Casdoor 登录入口返回 302，未登录的状态接口返回 401，未授权的设备 WebSocket 握手返回 403。
 - Client1 用原身份重连。Client2 截至验收尚未重连。实际语音与睡前朗读待实机验证。
 - 受限回滚目录为 `/opt/esp32-audio/.rollback-guangzhou.isdmMDhG`，含原数据目录、配置、原运行代码和旧镜像标签。目录权限 700。
+- 2026-12-25 UTC，MCP 工具版本已撤销并重新部署为原有睡前故事规则版本（仅保留 Client1/Client2 音色改动）。广州镜像重建并启动，`app/mcp.py` 已移除，数据库保持 v4，Client2 Piper 模型保留。本地 52 个服务端测试通过；管理入口 302、未登录状态接口 401，设备 WebSocket 已恢复连接。
+- MCP 版本切换前的回滚目录为 `/opt/esp32-audio/.rollback-guangzhou.mcp-20261225-063721`，含旧代码、旧数据目录、配置和旧镜像标签 `server-gateway:rollback-mcp-20261225-063721`。
+- 2026-12-24 UTC，语音停止判定与睡前分段预取修正部署到广州。仅替换 `server/app/assistant.py` 并重建网关镜像，现网 `.env` 与 Caddy 配置未变。本地 67 个服务端测试通过；容器运行正常，管理入口 302、未登录状态接口 401，设备 WebSocket 已恢复连接，数据库保持 v4，容器内 Piper 合成 55728 字节 PCM 成功。
+- 本次回滚目录为 `/opt/esp32-audio/.rollback-guangzhou.voice-20261224-230758`，含旧代码、旧数据（停服后复制）、配置和旧镜像标签 `server-gateway:rollback-voice-20261224-230758`。

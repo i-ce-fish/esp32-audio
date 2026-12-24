@@ -77,8 +77,14 @@ async def finish_track(h, s):
         await h.e(s, "ack")
 
 
+async def settle(condition):
+    async with asyncio.timeout(2):
+        while not condition():
+            await asyncio.sleep(0.001)
+
+
 @pytest.mark.asyncio
-async def test_lazy_question_resume_stop_and_replay(room):
+async def test_prefetch_question_resume_stop_and_replay(room):
     h, (a, *_) = room
     spoken = []
 
@@ -89,7 +95,8 @@ async def test_lazy_question_resume_stop_and_replay(room):
     h.ai.cloud.speak = speak
     await say(h, a, "开启睡前模式")
     await wait(a, PLAY)
-    assert spoken == ["海浪轻轻拍岸。" * 13]
+    await settle(lambda: len(spoken) == 2)
+    assert spoken == ["海浪轻轻拍岸。" * 13] * 2
     first = a.story
     await h.e(a, "ack")
     await say(h, a, "为什么有海浪？")
@@ -97,16 +104,17 @@ async def test_lazy_question_resume_stop_and_replay(room):
     assert spoken[-1] == "海浪轻轻拍岸。"
     await finish_track(h, a)
     await wait(a, PLAY)
-    assert len(a.track.data) == 6400 and len(spoken) == 2
+    assert len(a.track.data) == 6400 and len(spoken) == 3
     await say(h, a, "停止")
     await wait(a, IDLE)
-    assert len(spoken) == 2
+    assert len(spoken) == 3
     await say(h, a, "接着讲")
     await wait(a, PLAY)
-    assert len(a.track.data) == 6400 and len(spoken) == 2
+    assert len(a.track.data) == 6400 and len(spoken) == 3
     await finish_track(h, a)
     await wait(a, PLAY)
-    assert len(spoken) == 3
+    await settle(lambda: len(spoken) == 4)
+    assert spoken[3] == "海浪轻轻拍岸。" * 4
     await finish_track(h, a)
     await wait(a, PLAY)
     assert len(spoken) == 4
@@ -117,9 +125,10 @@ async def test_lazy_question_resume_stop_and_replay(room):
         row["feedback"] == 0 and row["elapsed"] == 900 and row["review"] == "放慢结尾"
     )
     assert not await h.db.tx(h.db.one, "select id from parts where pcm is not null")
+    before = len(spoken)
     await say(h, a, "重讲")
     await wait(a, PLAY)
-    assert a.story == first and spoken[0] == spoken[-1]
+    assert a.story == first and spoken[before] == "海浪轻轻拍岸。" * 13
     await say(h, a, "我不喜欢，换一个两分钟的")
     await wait(a, PLAY)
     assert a.story != first
@@ -252,18 +261,20 @@ async def test_long_draft_request_count(room, invalid):
         assert not spoken
         return
     await wait(a, PLAY)
+    await settle(lambda: len(spoken) == 2)
     parts = await h.db.tx(h.db.rows, "select text,pcm from parts order by id")
     assert "".join(p["text"] for p in parts) == manuscript
-    assert len(parts) == 47 and sum(p["pcm"] is not None for p in parts) == 1
-    assert spoken == [manuscript[:96]]
+    assert len(parts) == 47 and sum(p["pcm"] is not None for p in parts) == 2
+    assert spoken == [manuscript[:96]] * 2
     await h.e(a, "ack")
     await h.e(a, "ack")
-    assert len(spoken) == 1
+    assert len(spoken) == 2
     await finish_track(h, a)
     await wait(a, PLAY)
+    await settle(lambda: len(spoken) == 3)
     await say(h, a, "停止")
     await wait(a, IDLE)
-    assert len(spoken) == 2
+    assert len(spoken) == 3
 
 
 @pytest.mark.asyncio

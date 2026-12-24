@@ -11,7 +11,7 @@ from app.assistant import budget, due_time
 from app.auth import Auth
 from app.hub import CALL, HOLD, IDLE, LISTEN, NOTICE, PLAY, RING, Hub
 from app.main import create
-from app.storage import Storage, now
+from app.storage import FREE_VOICE, Storage, now
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from tests.fake_casdoor import finish, make_auth, sign_in, start
@@ -22,6 +22,9 @@ class Fake:
     chat_ready = True
     text = "睡前故事"
     inputs = 0
+
+    def speak_ready(self, d):
+        return True
 
     async def recognize(self, frames):
         self.inputs += 1
@@ -463,6 +466,8 @@ def test_wake_defaults(api):
     devices = {x["id"]: x for x in api.get("/state").json()["devices"]}
     assert devices[first]["wake"] == 3
     assert devices[second]["wake"] == 4
+    assert devices[second]["voice"] == FREE_VOICE
+    assert devices[second]["voice"] != devices[first]["voice"]
 
 
 def test_delete(api):

@@ -1,13 +1,21 @@
 import asyncio
+import io
 import json
 import os
 import re
+import sys
 import uuid
+import wave
+from pathlib import Path
 
+import edge_tts
 import httpx
+import miniaudio
 import websockets
+from piper.download_voices import download_voice
+from piper.voice import PiperVoice, SynthesisConfig
 
-from .storage import require
+from .storage import ROOT, require
 
 ASR_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference/"
 MODEL_URL = "https://wb.api.binyu.org/v1/chat/completions"
@@ -23,10 +31,21 @@ class Cloud:
         self.model_key = os.getenv("MODEL_KEY")
         self.model_url = os.getenv("MODEL_URL") or MODEL_URL
         self.volume = int(os.getenv("TTS_VOLUME") or 100)
+        self.piper_dir = Path(
+            os.getenv("PIPER_MODELS") or ROOT / "data" / "models"
+        )
+        self.piper_voices = {}
+        self.piper_lock = asyncio.Lock()
 
     @property
     def chat_ready(self):
         return bool(self.model_key)
+
+    def speak_ready(self, d):
+        voice = d.get("voice") or ""
+        return bool(voice) and (
+            voice.startswith(("edge:", "piper:")) or self.enabled
+        )
 
     def headers(self, key=None):
         require(key or self.key, "AI 未配置")
@@ -106,10 +125,19 @@ class Cloud:
         return text
 
     async def speak(self, d, text):
-        require(d["voice"], "未配置音色")
+        voice = d["voice"]
+        require(voice, "未配置音色")
+        if voice.startswith("edge:"):
+            async for block in self.speak_edge(voice[5:], d, text):
+                yield block
+            return
+        if voice.startswith("piper:"):
+            async for block in self.speak_piper(voice[6:], d, text):
+                yield block
+            return
         params = dict(
             text_type="PlainText",
-            voice=d["voice"],
+            voice=voice,
             format="pcm",
             sample_rate=16000,
             rate=d["rate"],
@@ -127,6 +155,88 @@ class Cloud:
         require(total and not total % 2)
         if buf:
             yield bytes(buf)
+
+    async def speak_edge(self, voice, d, text):
+        """Microsoft Edge TTS is free and needs no API token."""
+        require(voice, "未配置音色")
+        rate = round((d["rate"] - 1) * 100)
+        volume = max(-100, min(100, self.volume - 100))
+        communicate = edge_tts.Communicate(
+            text, voice, rate=f"{rate:+d}%", volume=f"{volume:+d}%"
+        )
+        encoded = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                encoded.extend(chunk["data"])
+        require(encoded, "语音服务失败")
+        decoded = await asyncio.to_thread(
+            miniaudio.decode,
+            bytes(encoded),
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=1,
+            sample_rate=16000,
+        )
+        audio = decoded.samples.tobytes()
+        if sys.byteorder == "big":
+            audio = (
+                b"".join(audio[i : i + 2][::-1] for i in range(0, len(audio), 2))
+            )
+        require(audio and len(audio) % 2 == 0 and len(audio) <= 6400000)
+        for i in range(0, len(audio), 16000):
+            yield audio[i : i + 16000]
+
+    @staticmethod
+    def pcm16(samples):
+        audio = samples.tobytes() if hasattr(samples, "tobytes") else bytes(samples)
+        if sys.byteorder == "big":
+            audio = b"".join(audio[i : i + 2][::-1] for i in range(0, len(audio), 2))
+        require(audio and len(audio) % 2 == 0 and len(audio) <= 6400000)
+        return audio
+
+    async def speak_piper(self, name, d, text):
+        """Piper synthesizes locally without an API token or network service."""
+        require(
+            re.fullmatch(r"[A-Za-z0-9_.-]+", name) and ".." not in name,
+            "音色无效",
+        )
+        async with self.piper_lock:
+            audio = await asyncio.to_thread(self.synthesize_piper, name, d, text)
+        for i in range(0, len(audio), 16000):
+            yield audio[i : i + 16000]
+
+    def synthesize_piper(self, name, d, text):
+        path = self.piper_dir / (name + ".onnx")
+        if not path.exists():
+            self.piper_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            download_voice(name, self.piper_dir)
+        require(path.exists(), "音色模型下载失败")
+        voice = self.piper_voices.get(name)
+        if voice is None:
+            voice = PiperVoice.load(str(path))
+            self.piper_voices[name] = voice
+        config = SynthesisConfig(
+            length_scale=max(0.5, min(2, 1 / d["rate"])),
+            volume=max(0, min(1, self.volume / 100)),
+        )
+        chunks = list(voice.synthesize(text, syn_config=config))
+        require(chunks, "语音服务失败")
+        pcm = b"".join(c.audio_int16_bytes for c in chunks)
+        rate = chunks[0].sample_rate
+        if rate == 16000:
+            return self.pcm16(pcm)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(pcm)
+        decoded = miniaudio.decode(
+            buf.getvalue(),
+            output_format=miniaudio.SampleFormat.SIGNED16,
+            nchannels=1,
+            sample_rate=16000,
+        )
+        return self.pcm16(decoded.samples)
 
     async def structured(self, d, task, context, tokens):
         require(self.model_key, "未配置文本模型")

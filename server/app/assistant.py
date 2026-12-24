@@ -44,6 +44,30 @@ def due_time(text, t=None):
     return due + day * (2 if "后天" in text else int("明天" in text or due <= t))
 
 
+# Spoken commands are often embedded in a sentence ("帮我暂停", "把故事停一下").
+# Keep the stop phrase itself, but not negations or questions about why playback stopped.
+STOP_SIGNAL = re.compile(
+    r"暂停|停一下|停一停|停下来|停播|停止|停下|先停|停吧|结束|"
+    r"(?:^|[，。！!？?,\s])停(?=$|[，。！!？?,\s])|"
+    r"(?:不|别|不要)(?:再)?(?:讲|说|播|放|听)了"
+)
+STOP_GOODBYE = re.compile(r"^(?:请|先)?(?:晚安|再见)")
+STOP_NEGATED = re.compile(
+    r"(?:不要|不用|不必|不需要|无需|不想|先别|别再|别|没有|没|还没|尚未|未|"
+    r"不可以|(?<!能)不能)(?:再)?(?:暂停|停止|停下|停下来|停播|停|结束)"
+)
+STOP_QUESTION = re.compile(
+    r"(?:为什么|为啥|怎么|怎么会|什么时候|哪里|谁|什么)[^。！？?!]{0,12}"
+    r"(?:暂停|停止|停下|停了|不讲了|别讲了|结束)"
+)
+
+
+def stop_requested(text):
+    if STOP_NEGATED.search(text) or STOP_QUESTION.search(text):
+        return False
+    return bool(STOP_SIGNAL.search(text) or STOP_GOODBYE.match(text))
+
+
 class Assistant:
     def __init__(self, h, cloud):
         self.h = h
@@ -52,7 +76,7 @@ class Assistant:
 
     async def prompt(self, s, text):
         d = await self.db.tx(self.db.device, s.key)
-        if not d["voice"] or not self.cloud.enabled:
+        if not self.cloud.speak_ready(d):
             return
         async for block in self.cloud.speak(d, text):
             await self.h.output(s, block)
@@ -69,9 +93,7 @@ class Assistant:
                 r"(请|帮我|我要|我想)?(打电话|拨打电话|呼叫)[。！!，\s]*", text
             ):
                 return h.dial(s)
-            if re.match(
-                "(请|先)?(暂停|停一下|停止|停下|不讲了|晚安|再见|结束|别讲了)", text
-            ):
+            if stop_requested(text):
                 s.story = None
                 return h.state(s, 0)
             if re.search("取消.*留言", text):
@@ -164,6 +186,16 @@ class Assistant:
                         "update devices set rate=max(0.5,min(2,rate+?)) where id=?",
                         -0.1 if slow else 0.1,
                         s.key,
+                    )
+                    # 已预取的下一段按旧语速合成，清掉；当前段保留以便续播。
+                    current = db.one(
+                        "select id from parts where story=? and done=0 order by id limit 1",
+                        s.story,
+                    )
+                    db.write(
+                        "update parts set pcm=null,audio=null where story=? and done=0 and id>?",
+                        s.story,
+                        current["id"] if current else 0,
                     )
                     return "story"
                 if positive:
@@ -309,42 +341,105 @@ class Assistant:
             ],
         )
 
-    async def narrate(self, s):
-        while ctx := await self.db.tx(self.context, s):
-            story, part, d, left = ctx
-            if not part:
-                rows, previous = await self.db.tx(self.history, story)
-                try:
-                    draft = await bedtime.compose(self.cloud, d, story, rows, previous)
-                except ValueError:
-                    s.story = None
-                    return await self.db.tx(self.h.notice, s, "未生成合适的睡前内容")
-                await self.db.tx(self.publish, story, draft)
-                continue
-            audio = part["pcm"]
-            if part["audio"]:
-                audio = await asyncio.to_thread(self.db.load, part["audio"])
-            if not audio:
-                audio = b"".join(
-                    [chunk async for chunk in self.cloud.speak(d, part["text"])]
-                )
-                require(audio and len(audio) <= 6400000 and not len(audio) % 2)
-                await self.db.tx(
-                    self.db.write,
-                    "update parts set pcm=? where id=?",
-                    audio,
-                    part["id"],
-                )
-            offset = part["offset"] or 0
-            if offset >= len(audio):
-                await self.db.tx(self.complete, story["id"], part["id"])
-                continue
-            await self.h.output(
-                s,
-                audio[offset : offset + left],
-                part["id"],
-                offset + left >= len(audio),
+    async def voice(self, d, part):
+        audio = part["pcm"]
+        if part["audio"]:
+            audio = await asyncio.to_thread(self.db.load, part["audio"])
+        if not audio:
+            audio = b"".join(
+                [chunk async for chunk in self.cloud.speak(d, part["text"])]
             )
+            require(audio and len(audio) <= 6400000 and not len(audio) % 2)
+
+            def store():
+                current = self.db.one(
+                    "select d.voice,d.rate from devices d join stories s on s.device=d.id where s.id=?",
+                    part["story"],
+                )
+                if (
+                    current
+                    and current["voice"] == d["voice"]
+                    and current["rate"] == d["rate"]
+                ):
+                    self.db.write(
+                        "update parts set pcm=? where id=?", audio, part["id"]
+                    )
+
+            await self.db.tx(store)
+        return audio
+
+    def next_part(self, story, part):
+        return self.db.one(
+            "select * from parts where story=? and id>? and done=0 order by id limit 1",
+            story,
+            part,
+        )
+
+    async def narrate(self, s):
+        prefetched = None
+        try:
+            while ctx := await self.db.tx(self.context, s):
+                story, part, d, left = ctx
+                if not part:
+                    rows, previous = await self.db.tx(self.history, story)
+                    try:
+                        draft = await bedtime.compose(
+                            self.cloud, d, story, rows, previous
+                        )
+                    except ValueError:
+                        s.story = None
+                        return await self.db.tx(self.h.notice, s, "未生成合适的睡前内容")
+                    await self.db.tx(self.publish, story, draft)
+                    continue
+                upcoming, prefetched = prefetched, None
+                audio = None
+                if upcoming and upcoming[0] == part["id"]:
+                    if upcoming[2] == (d["voice"], d["rate"]):
+                        audio = await upcoming[1]
+                    else:
+                        await self.voice_cancel(upcoming[1])
+                        await self.db.tx(
+                            self.db.write,
+                            "update parts set pcm=null,audio=null where id=?",
+                            part["id"],
+                        )
+                        part["pcm"] = part["audio"] = None
+                elif upcoming:
+                    await self.voice_cancel(upcoming[1])
+                if audio is None:
+                    audio = await self.voice(d, part)
+                offset = part["offset"] or 0
+                if offset >= len(audio):
+                    await self.db.tx(self.complete, story["id"], part["id"])
+                    continue
+                following = await self.db.tx(self.next_part, story["id"], part["id"])
+                if (
+                    following
+                    and not (following["pcm"] or following["audio"])
+                    and left > len(audio) - offset
+                ):
+                    prefetched = (
+                        following["id"],
+                        asyncio.create_task(self.voice(d, following)),
+                        (d["voice"], d["rate"]),
+                    )
+                await self.h.output(
+                    s,
+                    audio[offset : offset + left],
+                    part["id"],
+                    offset + left >= len(audio),
+                )
+        finally:
+            if prefetched:
+                await self.voice_cancel(prefetched[1])
+
+    @staticmethod
+    async def voice_cancel(task):
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
 
     def complete(self, story, part):
         self.db.write("update parts set done=1,pcm=null,audio=null where id=?", part)

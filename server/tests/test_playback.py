@@ -12,6 +12,9 @@ from app.storage import Storage, now
 class Silent:
     enabled = False
 
+    def speak_ready(self, d):
+        return False
+
 
 @pytest_asyncio.fixture
 async def room(tmp_path):

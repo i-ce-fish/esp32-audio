@@ -1,6 +1,7 @@
 """No external connection or audio generation: replay protocol events with zero buffers."""
 
 import json
+from array import array
 
 import httpx
 import pytest
@@ -75,6 +76,68 @@ async def test_streaming_provider(monkeypatch):
         async for _ in provider.speak({"voice": "", "rate": 1}, "test"):
             pytest.fail("No voice fallback allowed")
     assert not ws.sent
+
+
+@pytest.mark.asyncio
+async def test_free_edge_voice(monkeypatch):
+    seen = {}
+
+    class Communicate:
+        def __init__(self, text, voice, **kw):
+            seen.update(text=text, voice=voice, **kw)
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"mp3"}
+            yield {"type": "WordBoundary"}
+
+    class Decoded:
+        samples = array("h", [1] * 12000)
+
+    monkeypatch.setattr(cloud.edge_tts, "Communicate", Communicate)
+    monkeypatch.setattr(cloud.miniaudio, "decode", lambda *a, **kw: Decoded())
+    provider = cloud.Cloud()
+    assert provider.speak_ready({"voice": "edge:test"})
+
+    async def frames():
+        return [b async for b in provider.speak({"voice": "edge:test", "rate": 0.8}, "你好")]
+
+    assert [len(b) for b in await frames()] == [16000, 8000]
+    assert seen == dict(
+        text="你好", voice="test", rate="-20%", volume="+0%"
+    )
+
+
+@pytest.mark.asyncio
+async def test_free_local_voice(monkeypatch, tmp_path):
+    seen = {}
+
+    class Voice:
+        def synthesize(self, text, syn_config=None):
+            seen.update(text=text, config=syn_config)
+            yield type(
+                "Chunk",
+                (),
+                dict(audio_int16_bytes=bytes(16000), sample_rate=16000),
+            )
+
+    monkeypatch.setattr(cloud.PiperVoice, "load", lambda path: Voice())
+    (tmp_path / "fake.onnx").write_bytes(b"model")
+    provider = cloud.Cloud()
+    provider.piper_dir = tmp_path
+    assert provider.speak_ready({"voice": "piper:fake"})
+
+    async def frames():
+        return [
+            b
+            async for b in provider.speak(
+                {"voice": "piper:fake", "rate": 2.0}, "你好"
+            )
+        ]
+
+    result = await frames()
+    assert result == [bytes(16000)]
+    assert seen["text"] == "你好"
+    assert seen["config"].length_scale == 0.5
 
 
 @pytest.mark.asyncio
