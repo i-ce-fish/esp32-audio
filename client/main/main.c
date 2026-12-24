@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "frame.h"
+#include "discovery.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -20,7 +21,8 @@ enum { IDLE, LISTEN, CALL, RECORD, PLAY, THINK, RING, HOLD, NOTICE, UPDATE };
 static atomic_uint stream, opus_stream;
 int encode_call(uint8_t *src, uint8_t *dst, bool reset);
 int decode_call(uint8_t *src, uint32_t n, uint8_t *dst, bool reset);
-static atomic_bool linked, muted;
+static atomic_bool linked, muted, authenticated;
+static TaskHandle_t connection_task;
 static esp_websocket_client_handle_t ws;
 static const esp_afe_sr_iface_t *afe;
 static esp_afe_sr_data_t *audio;
@@ -163,7 +165,11 @@ static void receive(void *arg, esp_event_base_t base, int32_t event, void *ptr) 
     static uint8_t raw[3204], msg[2048];
     static int raw_len = -1, msg_len = -1;
     esp_websocket_event_data_t *d = ptr;
-    if (event == WEBSOCKET_EVENT_DISCONNECTED) {
+    if (event == WEBSOCKET_EVENT_FINISH) {
+        xTaskNotifyGive(connection_task);
+        return;
+    }
+    if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_CLOSED) {
         linked = false;
         stream = 0;
         raw_len = msg_len = -1;
@@ -228,6 +234,7 @@ static void receive(void *arg, esp_event_base_t base, int32_t event, void *ptr) 
         opus_stream = ((id & 255) == CALL && format && !strcmp(format, "opus")) ? id : 0;
         stream = id;
         muted = false;
+        authenticated = true;
         linked = true;
         ESP_LOGI("ws", "mode=%u %s", id & 255,
                  cJSON_GetStringValue(cJSON_GetObjectItem(j, "reason")) ?: "");
@@ -273,6 +280,47 @@ static void buttons(void) {
         click = 0;
     }
 }
+static void connect_gateway(void *arg) {
+    connection_task = xTaskGetCurrentTaskHandle();
+    static char headers[512];
+    snprintf(headers, sizeof headers, "Authorization: Bearer %s\r\nX-Role: %s\r\nX-Version: %s\r\nX-Protocol: 2\r\nX-Audio: pcm,opus;16000;20\r\n",
+             device_token, ROLE_NAME, esp_app_get_description()->version);
+    unsigned failures = 0;
+    for (;;) {
+        while (!online) vTaskDelay(pdMS_TO_TICKS(500));
+        const char *uri = service_endpoint(failures >= 3);
+        if (failures >= 3) failures = 0;
+        if (!uri) {
+            vTaskDelay(pdMS_TO_TICKS(15000));
+            continue;
+        }
+        // 保持同一个句柄，音频任务只在收到有效网关状态后发送数据。
+        if (!ws) {
+            esp_websocket_client_config_t conf = {
+                .uri = uri, .headers = headers, .buffer_size = 8192, .task_stack = 8192,
+                .disable_auto_reconnect = true, .network_timeout_ms = 5000,
+                .ping_interval_sec = 3, .pingpong_timeout_sec = 4,
+                .crt_bundle_attach = esp_crt_bundle_attach,
+            };
+            ws = esp_websocket_client_init(&conf);
+            assert(ws);
+            ESP_ERROR_CHECK(esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, receive, NULL));
+        }
+        authenticated = false;
+        if (online && esp_websocket_client_set_uri(ws, uri) == ESP_OK &&
+            esp_websocket_client_start(ws) == ESP_OK) {
+            // FINISH 每轮只触发一次。等旧任务退出后才能重设地址。
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            esp_websocket_client_stop(ws);
+            if (authenticated)
+                failures = 0;
+            else if (online)
+                ++failures;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+}
+
 void app_main(void) {
     network_init();
     board_init();
@@ -293,37 +341,21 @@ void app_main(void) {
     afe_config_free(cfg);
     output = xQueueCreate(12, sizeof(packet));
     assert(output);
-    static char headers[512];
-    snprintf(headers, sizeof headers, "Authorization: Bearer %s\r\nX-Role: %s\r\nX-Version: %s\r\nX-Protocol: 2\r\nX-Audio: pcm,opus;16000;20\r\n",
-             device_token, ROLE_NAME, esp_app_get_description()->version);
-    esp_websocket_client_config_t conf = {.uri = ENDPOINT,
-                                          .headers = headers,
-                                          .buffer_size = 8192,
-                                          .task_stack = 8192,
-                                          .reconnect_timeout_ms = 1500,
-                                          .network_timeout_ms = 5000,
-                                          .ping_interval_sec = 3,
-                                          .pingpong_timeout_sec = 4,
-                                          .crt_bundle_attach = esp_crt_bundle_attach};
-    ws = esp_websocket_client_init(&conf);
-    assert(ws);
-    esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, receive, NULL);
+    // NVS 写入需要内部 RAM 栈。
+    ESP_ERROR_CHECK(xTaskCreate(connect_gateway, "gateway", 8192, NULL, 4, NULL) == pdPASS
+                        ? ESP_OK : ESP_ERR_NO_MEM);
     start_audio_task(feed, "mic", 4096, 6, 0);
     start_audio_task(transmit, "uplink", 32768, 5, 1);
     start_audio_task(playback, "speaker", 24576, 5, tskNO_AFFINITY);
     esp_task_wdt_add(NULL);
     int last = -1;
     unsigned previous = 0, previous_fetch = 0;
-    bool started = false, valid = false;
+    bool valid = false;
     int64_t changed = 0, health = 0;
     // Used in bed: dim warm colours only, steady light, never blinking.
     const uint32_t colors[] = {0x050403, 0x0e0b06, 0x120e08, 0x161006, 0x100c08,
                                0x0c0a08, 0x241c0a, 0x100a04, 0x18140c, 0x1a1408};
     while (1) {
-        if (online && !started) {
-            ESP_ERROR_CHECK(esp_websocket_client_start(ws));
-            started = true;
-        }
         unsigned id = stream;
         int mode = id & 255;
         int state = !online ? -2 : !linked ? -1 : mode;

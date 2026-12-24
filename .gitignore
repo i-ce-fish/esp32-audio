@@ -21,3 +21,4 @@ identity.*
 *.bin
 *.pem
 *.key
+.wrangler/

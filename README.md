@@ -27,7 +27,7 @@ python3.12 -m venv .venv
 
 ## 客户端
 
-使用 ESP-IDF **5.5.2**，先激活其 `export.sh`，确认 `idf.py --version`。`client/upstream` 是固定提交的 [小智 v2.2.6](https://github.com/78/xiaozhi-esp32/tree/49ac8a6da399f27a9546d4f73640b7f86c24bac6)，不是浮动 main。配置 `client/.env` 的 ENDPOINT。正式构建 `DEV_LAN=0` 强制 WSS，忽略预设 Wi-Fi。开发时可设 WIFI_SSID、WIFI_PASSWORD、WIFI2、PASS2。两种构建都把设备身份单独写入本机的 `identity.bin`，不写入应用。
+使用 ESP-IDF **5.5.2**，先激活其 `export.sh`，确认 `idf.py --version`。`client/upstream` 是固定提交的 [小智 v2.2.6](https://github.com/78/xiaozhi-esp32/tree/49ac8a6da399f27a9546d4f73640b7f86c24bac6)，不是浮动 main。正式构建 `DEV_LAN=0` 通过 [公共配置](https://config.binyu.org/services.json) 获取入口，强制 WSS，忽略 `ENDPOINT` 和预设 Wi-Fi。仅 `DEV_LAN=1` 使用固定 `ENDPOINT`。开发时可设 WIFI_SSID、WIFI_PASSWORD、WIFI2、PASS2。两种构建都把设备身份单独写入本机的 `identity.bin`，不写入应用。
 
 ```sh
 client/build.sh client2 build
@@ -39,6 +39,20 @@ client/build.sh client1 build
 - 首次无网络或按住 BOOT 6 秒进入 `Audio-Setup`；密码见该设备本地 `identity.csv` 的 `setup` 行。连接后开 `http://192.168.4.1` 配 2.4 GHz。NVS Wi-Fi 优先，然后轮换两个开发预设。橙色未联网、紫红网关离线、暗青待机、青色聆听、黄色思考、蓝色播放、红色录留言、黄绿闪烁即将接通、绿色通话。
 - 短按或唤醒开始聆听、打断。停顿约 0.75 秒或短按提交；回复后继续聆听，20 秒超时。双击或说“打电话”拨号，双方提示后自动接通；仅按键主动挂断，意外掉线保留 10 秒。通话时不响应唤醒。长按约 1 秒松开录留言，再短按发送，最长 60 秒；也可说“明天晚上八点发留言”“取消留言”。语音定时按北京时间，网页按浏览器时区。
 - 仅 Client1：说“讲个睡前故事”“讲十分钟海边的故事”“换个故事”“慢一点”“停止”“接着讲”。默认 15 分钟、单次最多 30 分钟；换题不重置，按播放确认累计，来电后续播。故事按段落生成并保留文本和偏移；普通对话使用流式识别、增量生成、分句合成、分块播放。进度为扬声器写入回执，不是声学测量。
+
+### 生产设备地址
+
+设备优先读 NVS，无缓存或联网状态下连续三次连接失败才获取配置。收到有效网关状态即视为连接成功。配置获取失败时保留旧值，无缓存时每 15 秒重试。正常运行不轮询，已有连接不会主动切换。
+
+广州现用 `wss://1.12.42.238:443/device` 和公网 IP 证书。仓库中的域名版 Caddyfile 是另一种部署示例，勿覆盖广州现网配置。
+
+更新时先验证新入口的证书和服务，再修改 [services.json](cloudflare/services.json) 的 `esp32-audio` 并递增 `version`。保留其他服务，整个文件不超过 4096 字节。目录公开，禁止放入密钥。使用已授权的 Wrangler 在仓库根目录发布。
+
+```sh
+wrangler pages deploy cloudflare --project-name=binyu-services --branch=main
+```
+
+在 Cloudflare 清除单个 URL `https://config.binyu.org/services.json` 的缓存（边缘 TTL 30 天），用 `curl -i https://config.binyu.org/services.json` 核对新值。回退时恢复旧地址、递增版本并重复发布和清缓存。
 
 ## 测试与运维
 

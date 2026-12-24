@@ -1,0 +1,8 @@
+{
+  "esp32-audio": {
+    "version": 1,
+    "protocol": "wss",
+    "host": "1.12.42.238",
+    "port": 443
+  }
+}

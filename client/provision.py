@@ -22,8 +22,6 @@ def env(path):
 def generate(role):
     config = env(".env")
     token = config.get("DEVICE_TOKEN") or env("../server/.env")[role.upper() + "_TOKEN"]
-    endpoint = config["ENDPOINT"]
-    url = urlsplit(endpoint)
     if not (
         24 <= len(token) <= 128
         and token.isascii()
@@ -31,21 +29,24 @@ def generate(role):
         and " " not in token
     ):
         raise ValueError("Invalid device token")
-    if (
-        not url.hostname
-        or url.username
-        or url.path != "/device"
-        or url.query
-        or url.fragment
-        or len(endpoint) > 255
-    ):
-        raise ValueError("Invalid endpoint")
     dev = config.get("DEV_LAN") == "1"
-    if url.scheme != "wss" and not (dev and url.scheme == "ws"):
-        raise ValueError("WSS required outside DEV_LAN")
     out = Path("build-" + role)
     header = out / "local.h"
-    content = f'#define ROLE_NAME "{role}"\n#define ENDPOINT {json.dumps(endpoint)}\n#define STORY_ENABLED {int(role == "client1")}\n'
+    content = f'#define ROLE_NAME "{role}"\n#define STORY_ENABLED {int(role == "client1")}\n'
+    if dev:
+        endpoint = config["ENDPOINT"]
+        url = urlsplit(endpoint)
+        if (
+            url.scheme not in ("ws", "wss")
+            or not url.hostname
+            or url.username is not None
+            or url.path != "/device"
+            or url.query
+            or url.fragment
+            or len(endpoint) > 255
+        ):
+            raise ValueError("Invalid LAN endpoint")
+        content += f"#define LAN_ENDPOINT {json.dumps(endpoint)}\n"
     if not header.exists() or header.read_text() != content:
         header.write_text(content)
     rows = io.StringIO()
