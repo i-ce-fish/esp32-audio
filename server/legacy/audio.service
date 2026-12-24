@@ -1,0 +1,14 @@
+[Unit]
+Description=Audio assistant gateway
+After=network-online.target
+[Service]
+User=audio
+WorkingDirectory=/opt/esp32-audio/server
+ExecStart=/usr/bin/node --env-file=.env app.mjs
+Restart=on-failure
+RestartSec=3
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
