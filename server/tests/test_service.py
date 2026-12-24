@@ -29,7 +29,38 @@ class Fake:
             pass
         return self.text
 
-    async def chat(self, d, text, history, story=None):
+    async def embed(self, texts):
+        return [None] * len(texts)
+
+    async def structured(self, d, task, context, tokens):
+        if "选题" not in context:
+            title = "新月" if context["近期内容"] else "潮汐"
+            return dict(
+                candidates=[
+                    dict(
+                        title=title,
+                        summary=title,
+                        category=context["方向"],
+                        subcategory="夜晚",
+                    )
+                ]
+            )
+        return dict(
+            **context["选题"],
+            content="海浪轻轻拍岸。" * 30,
+            review="放慢结尾",
+            tags=dict(
+                主题=["海"],
+                氛围=["宁静"],
+                场景=["沙滩"],
+                叙述风格=["散文"],
+                知识密度="低",
+                情节强度="低",
+                理解难度="低",
+            ),
+        )
+
+    async def chat(self, d, text, history):
         yield "海浪轻轻拍岸。"
 
     async def speak(self, d, text):
@@ -214,7 +245,9 @@ async def test_story(room):
     assert len(a.track.data) == 6400
     await say(h, a, "换个故事，我喜欢海边")
     await wait(a, PLAY)
-    assert (await db.tx(db.one, "select budget from stories"))["budget"] == 180000
+    replacement = await db.tx(db.one, "select * from stories order by id desc limit 1")
+    assert replacement["budget"] == 900000 and replacement["id"] != story["id"]
+    assert not await db.tx(db.one, "select * from parts where story=?", story["id"])
     assert (
         "海边" in (await db.tx(db.device, a.key))["memory"]
         and not (await db.tx(db.device, b.key))["memory"]
@@ -223,7 +256,7 @@ async def test_story(room):
     await wait(a, IDLE)
     await say(h, a, "接着讲")
     await wait(a, PLAY)
-    assert a.story == story["id"]
+    assert a.story == replacement["id"]
     await say(h, b, "讲睡前故事")
     await wait(b, PLAY)
     assert not b.story
@@ -297,7 +330,7 @@ async def test_remove(room):
 def test_timers():
     assert (
         budget("讲故事") == 900000
-        and budget("六十分钟") == 1800000
+        and budget("六十分钟") == 1500000
         and budget("十二分钟") == 720000
     )
     assert (
@@ -316,11 +349,11 @@ def api(tmp_path):
         yield c
 
 
-def register(c):
-    p = c.post("/register", json={"role": "client1"}).json()
+def register(c, role="client1"):
+    p = c.post("/register", json={"role": role}).json()
     return p["id"], {
         "Authorization": "Bearer " + p["token"],
-        "X-Role": "client1",
+        "X-Role": role,
         "X-Version": "1",
     }
 
@@ -416,10 +449,20 @@ def test_config(api):
     k, h = register(api)
     register(api)
     p = next(x for x in api.get("/state").json()["devices"] if x["id"] == k)
-    p.update(model="test", voice="voice", wake=2)
+    p.update(model="test", voice="voice", wake=4)
     p.pop("pair")
     assert api.post("/config", json=p).status_code == 200
-    assert sum(x["model"] == "test" for x in api.get("/state").json()["devices"]) == 1
+    devices = api.get("/state").json()["devices"]
+    assert sum(x["model"] == "test" for x in devices) == 1
+    assert next(x for x in devices if x["id"] == k)["wake"] == 4
+
+
+def test_wake_defaults(api):
+    first, _ = register(api)
+    second, _ = register(api, "client2")
+    devices = {x["id"]: x for x in api.get("/state").json()["devices"]}
+    assert devices[first]["wake"] == 3
+    assert devices[second]["wake"] == 4
 
 
 def test_delete(api):
@@ -558,3 +601,26 @@ def test_ota_legacy_blocked(api):
             ).status_code
             == 400
         )
+
+
+@pytest.mark.asyncio
+async def test_empty_recognition_prompts_then_accepts_story(room):
+    h, (a, *_) = room
+    spoken = []
+
+    async def speak(d, text):
+        spoken.append(text)
+        yield bytes(3200)
+
+    h.ai.cloud.speak = speak
+    await say(h, a, "  ")
+    await wait(a, PLAY)
+    assert spoken == ["没听清，请重新唤醒我再说一遍。"]
+    assert not await h.db.tx(h.db.one, "select id from stories")
+    log = await h.db.tx(h.db.one, "select event from logs order by id desc limit 1")
+    assert log["event"] == "语音识别为空，时长 100 ms，峰值 0"
+    await h.e(a, "ack")
+    await wait(a, IDLE)
+    await say(h, a, "给我讲个故事")
+    await wait(a, PLAY)
+    assert a.track.part and spoken[-1].startswith("海浪")

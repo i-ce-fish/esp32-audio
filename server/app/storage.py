@@ -113,7 +113,7 @@ class Storage:
             VOICE,
             "",
             45,
-            1,
+            3 if comp else 4,
             1.0,
         )
         return k

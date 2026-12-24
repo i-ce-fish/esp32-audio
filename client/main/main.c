@@ -39,6 +39,8 @@ static void start_audio_task(TaskFunction_t fn, const char *name, unsigned stack
     ESP_ERROR_CHECK(result == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }
 static atomic_int wake = 1;
+// AFE holds two WakeNet models at once: bank 0 is 1/2, bank 1 is 3/4.
+static int wake_bank;
 static bool dual_wake;
 static char ota_url[512], ota_sha[65];
 typedef struct {
@@ -47,6 +49,21 @@ typedef struct {
     uint8_t pcm[3200];
 } packet;
 static int64_t ms(void) { return esp_timer_get_time() / 1000; }
+static int default_wake(void) {
+    return strcmp(ROLE_NAME, "client1") == 0 ? 3 : 4;
+}
+static int wake_local(int word) {
+    return word >= 3 ? word - 2 : word;
+}
+static const char *wake_model(int word) {
+    switch (word) {
+    case 1: return "nihaoxiaozhi";
+    case 2: return "xiaoaitongxue";
+    case 3: return "xiaobinxiaobin";
+    case 4: return "xiaomingtongxue";
+    }
+    return NULL;
+}
 static void signal_event(const char *event, unsigned id) {
     if (!linked)
         return;
@@ -91,8 +108,10 @@ static void transmit(void *arg) {
         }
         if (mode != CALL && mode != RECORD && mode != LISTEN) {
             if ((mode == IDLE || mode == PLAY || mode == THINK) && wake &&
-                r->wakeup_state == WAKENET_DETECTED && (!dual_wake || r->wakenet_model_index == wake)) {
-                signal_event("listen", id);
+                r->wakeup_state == WAKENET_DETECTED) {
+                int local = wake_local(wake);
+                if (r->wakenet_model_index == local && (local == 1 || dual_wake))
+                    signal_event("listen", id);
             }
             continue;
         }
@@ -204,11 +223,30 @@ static void receive(void *arg, esp_event_base_t base, int32_t event, void *ptr) 
           *s = cJSON_GetObjectItem(j, "id");
     if (cJSON_IsNumber(v))
         volume(v->valueint);
-    if (cJSON_IsBool(w))
-        wake = cJSON_IsTrue(w);
+    if (cJSON_IsBool(w)) {
+        if (!cJSON_IsTrue(w))
+            wake = 0;
+        else if (!wake)
+            wake = default_wake();
+    }
     cJSON *word = cJSON_GetObjectItem(j, "word");
-    if (cJSON_IsNumber(word) && dual_wake)
-        wake = word->valueint;
+    if (cJSON_IsNumber(word)) {
+        int selected = word->valueint;
+        if (selected < 0 || selected > 4) {
+            cJSON_Delete(j);
+            return;
+        }
+        if (selected && (selected >= 3) != wake_bank) {
+            wake_word_set(selected);
+            ESP_LOGI("audio", "wake word bank changed, restarting");
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_restart();
+        }
+        if (selected != wake) {
+            wake = selected;
+            wake_word_set(selected);
+        }
+    }
     if (cJSON_IsNumber(s)) {
         if (s->valuedouble < 0 || s->valuedouble > UINT32_MAX) {
             cJSON_Delete(j);
@@ -330,10 +368,23 @@ void app_main(void) {
     cfg->aec_init = true;
     cfg->vad_init = true;
     cfg->wakenet_init = true;
-    cfg->wakenet_model_name = esp_srmodel_filter(models, ESP_WN_PREFIX, "nihaoxiaozhi");
-    cfg->wakenet_model_name_2 = esp_srmodel_filter(models, ESP_WN_PREFIX, "xiaoaitongxue");
+    int selected = wake_word_get(default_wake());
+    if (selected < 0 || selected > 4)
+        selected = default_wake();
+    wake = selected;
+    wake_bank = (selected ? selected : default_wake()) >= 3;
+    int base = wake_bank ? 3 : 1;
+    cfg->wakenet_model_name =
+        esp_srmodel_filter(models, ESP_WN_PREFIX, wake_model(base));
+    cfg->wakenet_model_name_2 =
+        esp_srmodel_filter(models, ESP_WN_PREFIX, wake_model(base + 1));
     dual_wake = cfg->wakenet_model_name_2 != NULL;
-    assert(cfg->wakenet_model_name);
+    if (!cfg->wakenet_model_name) {
+        ESP_LOGE("audio", "no wake model available");
+        cfg->wakenet_init = false;
+        wake = 0;
+    }
+    ESP_LOGI("audio", "wake=%d bank=%d", (int)wake, wake_bank);
     cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
     afe = esp_afe_handle_from_config(cfg);
     audio = afe->create_from_config(cfg);

@@ -153,6 +153,17 @@ void network_init(void) {
     else
         connect_next(NULL);
 }
+int wake_word_get(int fallback) {
+    uint8_t value;
+    if (nvs_get_u8(store, "wake", &value) == ESP_OK && value <= 4)
+        return value;
+    return fallback;
+}
+void wake_word_set(int value) {
+    if (value < 0 || value > 4 || nvs_set_u8(store, "wake", (uint8_t)value) ||
+        nvs_commit(store))
+        ESP_LOGW("net", "wake word not saved");
+}
 // Hash the exact downloaded binary, not the image digest embedded by IDF.
 #include "mbedtls/sha256.h"
 void upgrade(const char *url, const char *sha) {

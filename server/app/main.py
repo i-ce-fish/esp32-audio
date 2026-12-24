@@ -245,7 +245,7 @@ def create(path, auth=None, cloud=None):
                 "select id,sender,recipient,due,state from messages order by id desc limit 100"
             ),
             stories=db.rows(
-                "select *, (select group_concat(text,char(10)) from parts where story=stories.id) body from stories order by id desc limit 30"
+                "select id,device,created,topic,elapsed,budget, (select group_concat(text,'') from (select text from parts where story=stories.id order by id)) body from stories order by id desc limit 30"
             ),
             logs=db.rows("select * from logs order by id desc limit 100"),
         )
@@ -283,7 +283,7 @@ def create(path, auth=None, cloud=None):
                 and fields[2].strip()
                 and type(v) == int
                 and 0 <= v <= 90
-                and w in (0, 1, 2)
+                and w in (0, 1, 2, 3, 4)
                 and type(r) in (int, float)
                 and 0.5 <= r <= 2,
                 "配置无效",

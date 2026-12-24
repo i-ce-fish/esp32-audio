@@ -117,3 +117,59 @@ async def test_chat_gateway(monkeypatch):
     with pytest.raises(ValueError):
         async for _ in provider.chat(d, "晚安", []):
             pytest.fail("Chat without a model key must fail")
+
+
+@pytest.mark.asyncio
+async def test_bedtime_model_and_embeddings(monkeypatch):
+    monkeypatch.setenv("MODEL_KEY", "writer")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "vectors")
+    monkeypatch.setenv("EMBEDDING_URL", "https://example.org/embeddings")
+
+    def handler(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith("embeddings"):
+            assert request.headers["authorization"] == "Bearer vectors"
+            assert body["input"] == ["晨光", "溪流"]
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"index": 1, "embedding": [1, 0]},
+                        {"index": 0, "embedding": [0, 1]},
+                    ]
+                },
+            )
+        assert request.headers["authorization"] == "Bearer writer"
+        assert body["max_tokens"] == 7000 and body["response_format"] == {
+            "type": "json_object"
+        }
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": '{"content":"小溪"}'}}]}
+        )
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        cloud.httpx,
+        "AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
+    )
+    provider = cloud.Cloud()
+    assert await provider.embed(["晨光", "溪流"]) == [[0, 1], [1, 0]]
+    assert await provider.structured(
+        {"model": "deepseek-v4.1-flash"}, "写一篇", {}, 7000
+    ) == {"content": "小溪"}
+
+
+@pytest.mark.asyncio
+async def test_recognition_without_final_text(monkeypatch):
+    class SilentSocket(Socket):
+        async def __aiter__(self):
+            yield json.dumps({"header": {"event": "task-started"}})
+            yield json.dumps({"header": {"event": "task-finished"}})
+
+    async def frames():
+        yield bytes(3200)
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "unit-test")
+    monkeypatch.setattr(cloud.websockets, "connect", lambda *a, **kw: SilentSocket())
+    assert await cloud.Cloud().recognize(frames()) == ""

@@ -13,4 +13,6 @@ void network_init(void);
 extern char device_token[129];
 void provision(void);
 void upgrade(const char *url, const char *sha);
+int wake_word_get(int fallback);
+void wake_word_set(int value);
 extern volatile bool online;

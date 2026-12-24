@@ -59,6 +59,7 @@ class Track:
     data: bytes
     msg: int | None = None
     part: int | None = None
+    full_part: bool = False
     sent: int = 0
     ack: int = 0
     repeats: int = 0
@@ -253,7 +254,7 @@ class Hub:
         if record:
             self.start(s, self.store_note(s, b, s.pair, s.due))
         else:
-            self.start(s, self.ai.answer(s, asr))
+            self.start(s, self.ai.answer(s, asr, b))
 
     async def store_note(self, s, b, p, due):
         ref = await asyncio.to_thread(self.db.save, b)
@@ -319,6 +320,8 @@ class Hub:
         if n < len(t.data):
             return self.pump(s)
         s.track = None
+        if t.part and t.full_part:
+            self.ai.complete(s.story, t.part)
         t.done.set()
         if t.msg:
             self.db.write(
@@ -328,8 +331,8 @@ class Hub:
         else:
             self.state(s, THINK, keep=True)
 
-    async def output(self, s, b, part=None):
-        t = Track(b, part=part)
+    async def output(self, s, b, part=None, full_part=False):
+        t = Track(b, part=part, full_part=full_part)
         await self.db.tx(self.play, s, t)
         await t.done.wait()
 
@@ -414,9 +417,12 @@ class Hub:
                 self.finish(s)
             elif s.mode == PLAY and s.track and age > STALL and self.resend(s, time):
                 pass
-            elif age > {NOTICE: 3000, LISTEN: 20000, THINK: 155000, PLAY: 8000}.get(
-                s.mode, float("inf")
-            ):
+            elif age > {
+                NOTICE: 3000,
+                LISTEN: 20000,
+                THINK: 330000 if s.story else 155000,
+                PLAY: 8000,
+            }.get(s.mode, float("inf")):
                 s.story = None
                 self.state(s, IDLE)
             elif s.mode == IDLE and age >= 500:

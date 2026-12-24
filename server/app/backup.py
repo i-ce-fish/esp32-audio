@@ -1,4 +1,4 @@
-"""Export a new, self-contained v1-compatible database without altering the source."""
+"""Export a self-contained database at the source schema revision without altering the source."""
 
 import argparse
 import fcntl

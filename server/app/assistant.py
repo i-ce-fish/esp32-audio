@@ -1,6 +1,8 @@
 import asyncio
+import json
 import re
 
+from . import bedtime
 from .storage import now, require
 
 NUM = r"([零一二两三四五六七八九十0-9]+)"
@@ -20,7 +22,7 @@ def number(v):
 def budget(text):
     m = re.search(NUM + r"\s*分钟", text)
     return 60000 * (
-        max(1, min(30, number(m[1]))) if m else 30 if "小时" in text else 15
+        max(1, min(25, number(m[1]))) if m else 25 if "小时" in text else 15
     )
 
 
@@ -60,12 +62,16 @@ class Assistant:
         db = self.db
         k = s.key
         h = self.h
+        if s.story:
+            db.write("update stories set interacted=1 where id=?", s.story)
         try:
             if re.fullmatch(
                 r"(请|帮我|我要|我想)?(打电话|拨打电话|呼叫)[。！!，\s]*", text
             ):
                 return h.dial(s)
-            if re.match("停止|停下|不讲了|晚安|再见|结束|别讲了", text):
+            if re.match(
+                "(请|先)?(暂停|停一下|停止|停下|不讲了|晚安|再见|结束|别讲了)", text
+            ):
                 s.story = None
                 return h.state(s, 0)
             if re.search("取消.*留言", text):
@@ -81,72 +87,157 @@ class Assistant:
         except ValueError as exc:
             return h.notice(s, str(exc))
         if re.search(
-            "喜欢|不想|不要|别讲|记住|偏好|慢一点|快一点|换个|续讲|继续讲|接着讲", text
-        ):
+            "喜欢|不想|不要|别讲|记住|偏好|慢一点|快一点", text
+        ) and not re.search("吗|[?？]", text):
             db.write(
                 "update devices set memory=substr(memory||char(10)||?,-3000) where id=?",
                 text,
                 k,
             )
         d = db.device(k)
-        if d["role"] == "client1" and (
-            s.story or re.search("睡前|故事|哄我睡|续讲|接着讲|继续讲|陪我睡", text)
-        ):
-            resume = re.search("续讲|继续|接着|上次", text)
-            if not s.story:
-                latest = resume and db.one(
-                    "select * from stories where device=? order by id desc limit 1", k
-                )
-                if latest:
-                    s.story = latest["id"]
-                    db.write(
-                        "update stories set budget=elapsed+? where id=?",
-                        budget(text),
-                        s.story,
-                    )
-                else:
-                    s.story = db.write(
-                        "insert into stories(device,created,topic,elapsed,budget) values(?,?,?,0,?)",
-                        k,
-                        now(),
-                        text,
-                        budget(text),
-                    )
-            if not resume:
-                db.write("update parts set audio=null where story=?", s.story)
-                db.write("update stories set topic=? where id=?", text, s.story)
-            delta = (
-                -0.1
-                if re.search("慢一点|慢点|慢些", text)
-                else 0.1
-                if re.search("快一点|快点|快些", text)
-                else 0
-            )
-            if delta:
-                db.write(
-                    "update devices set rate=max(0.5,min(2,rate+?)) where id=?",
-                    delta,
-                    k,
-                )
-            return "story"
-        return d, db.rows(
+        if d["role"] == "client1":
+            result = self.story_command(s, text)
+            if result:
+                return result
+        history = db.rows(
             "select question,answer from turns where device=? order by id desc limit 10",
             k,
         )[::-1]
+        if s.story:
+            heard = db.rows(
+                "select text from parts where story=? and (done=1 or offset>0) order by id desc limit 5",
+                s.story,
+            )
+            d["persona"] += "。简短回答插问，不续讲。刚才讲到：" + "".join(
+                p["text"] for p in reversed(heard)
+            )
+        return d, history
 
-    async def answer(self, s, audio):
-        text = await audio
-        result = await self.db.tx(self.route, s, text.strip())
+    def story_command(self, s, text):
+        db = self.db
+        replay = re.search("重讲|再讲一遍|从头讲|重播|重新播放", text)
+        sequel = re.search("续写|续集|下一章|后续故事", text)
+        resume = re.search("续讲|继续讲|接着讲|继续播放|接着播|^继续[。！!]*$", text)
+        replace = re.search("换一?个|换一?篇|换一?种|换个主题|重新生成|不想听", text)
+        negative = re.search("不喜欢|讨厌|不好听", text)
+        positive = re.search("喜欢|讲得好|好听", text)
+        start = re.search("睡前|故事|哄我睡|陪我睡|哄我入睡", text)
+        retrospective = re.search(
+            "刚才|上次|上一[篇段个]|这[篇段个](故事|内容)", text
+        ) and (positive or negative)
+        if not (s.story or replay or sequel or resume or start or retrospective):
+            return
+        latest = db.one(
+            "select * from stories where device=? and exists(select 1 from parts where story=stories.id) order by id desc limit 1",
+            s.key,
+        )
+        if (
+            not s.story
+            and retrospective
+            and latest
+            and not (replay or sequel or resume or replace)
+        ):
+            db.write(
+                "update stories set feedback=? where id=?",
+                -4 if negative else 4,
+                latest["id"],
+            )
+            return "记住了"
+        if s.story:
+            if not (replace or replay or sequel or resume) and re.search(
+                "为什么|什么|怎么|哪里|谁|吗|[?？]", text
+            ):
+                return
+            if negative or replace or positive:
+                score = -4 if negative else -1 if replace else 4
+                db.write(
+                    "update stories set feedback=? where id=? and (abs(feedback)<4 or abs(?)=4)",
+                    score,
+                    s.story,
+                    score,
+                )
+            if not (replace or negative or replay or sequel or resume):
+                slow = re.search("慢一点|慢点|慢些", text)
+                fast = re.search("快一点|快点|快些", text)
+                if slow or fast:
+                    db.write(
+                        "update devices set rate=max(0.5,min(2,rate+?)) where id=?",
+                        -0.1 if slow else 0.1,
+                        s.key,
+                    )
+                    return "story"
+                if positive:
+                    return "story"
+                if not (start or re.search("讲讲|讲一?[个段篇]|我想听|改成", text)):
+                    return
+        if (resume or replay or sequel) and not (replace or negative):
+            if not latest:
+                return "没有可继续的内容"
+            if replay and not sequel:
+                db.write(
+                    "update parts set done=0,offset=0,pcm=null,audio=null where story=?",
+                    latest["id"],
+                )
+                db.write("update stories set elapsed=0 where id=?", latest["id"])
+            if not sequel:
+                if not replay and (
+                    latest["elapsed"] >= latest["budget"]
+                    or not db.one(
+                        "select id from parts where story=? and done=0", latest["id"]
+                    )
+                ):
+                    return "这篇已经结束了"
+                s.story = latest["id"]
+                return "story"
+        specific = re.sub(
+            r"不想听|我不喜欢|我讨厌|这篇|这个|请|帮我|给我|我要|我想听|开启|进入|打开|模式|来|讲|说|听|一?个|一?篇|换|睡前|故事|哄我入睡|哄我睡|陪我睡|不喜欢|分钟|小时|半|的|吧|[零一二两三四五六七八九十0-9\W]",
+            "",
+            text,
+        )
+        db.write(
+            "delete from stories where device=? and metadata is null and not exists(select 1 from parts where story=stories.id) and elapsed=0",
+            s.key,
+        )
+        s.story = db.write(
+            "insert into stories(device,created,topic,elapsed,budget,explored) values(?,?,?,0,?,?)",
+            s.key,
+            now(),
+            text,
+            budget(text),
+            None if specific or sequel else 0,
+        )
+        return "story"
+
+    def unheard(self, s, duration, peak):
+        self.db.log(s.key, f"语音识别为空，时长 {duration} ms，峰值 {peak}")
+        # 再次聆听会取消生成或播放。只恢复当前会话，不能从历史中重启已停止的故事。
+        if s.story:
+            return "story"
+        return "没听清，请重新唤醒我再说一遍。"
+
+    async def answer(self, s, asr, pcm):
+        text = (await asr).strip()
+        if text:
+            result = await self.db.tx(self.route, s, text)
+        else:
+            peak = max(map(abs, memoryview(pcm).cast("h")), default=0)
+            result = await self.db.tx(self.unheard, s, len(pcm) // 32, peak)
+        del pcm
         if not result:
             return
         if result == "story":
             return await self.narrate(s)
+        if isinstance(result, str):
+            s.story = None
+            return await self.prompt(s, result)
         d, history = result
         reply = ""
         async for sentence in self.cloud.chat(d, text, history):
             reply += sentence
             async for block in self.cloud.speak(d, sentence):
                 await self.h.output(s, block)
+        if s.story:
+            return await self.narrate(s)
 
         def done():
             self.db.write(
@@ -162,66 +253,103 @@ class Assistant:
     def context(self, s):
         db = self.db
         story = db.one("select * from stories where device=? and id=?", s.key, s.story)
+        part = db.one(
+            "select * from parts where story=? and done=0 order by id limit 1", s.story
+        )
         left = int((story["budget"] - story["elapsed"]) * 32)
-        if left <= 0:
+        if left <= 0 or (
+            not part
+            and (
+                story["metadata"]
+                or db.one("select id from parts where story=?", s.story)
+            )
+        ):
+            db.write("update parts set pcm=null,audio=null where story=?", s.story)
             s.story = None
             self.h.state(s, 0)
             return
-        part = db.one(
-            "select * from parts where story=? and audio is not null order by id limit 1",
-            s.story,
+        return story, part, db.device(s.key), left
+
+    def history(self, story):
+        rows = self.db.rows(
+            "select metadata,vector,explored,feedback,review from stories where device=? and metadata is not null order by id desc",
+            story["device"],
         )
-        history = "".join(
-            p["text"]
-            for p in db.rows(
-                "select text from parts where story=? order by id desc limit 5", s.story
-            )[::-1]
-        )
-        recent = "、".join(
-            p["topic"]
-            for p in db.rows(
-                "select topic from stories where device=? and id<>? order by id desc limit 5",
-                s.key,
-                s.story,
+        previous = ""
+        if re.search("续写|续集|下一章|后续故事", story["topic"]):
+            parts = self.db.rows(
+                "select p.text from parts p join stories s on s.id=p.story where s.device=? order by p.id desc limit 10",
+                story["device"],
             )
+            previous = "".join(p["text"] for p in reversed(parts))
+        return rows, previous
+
+    def publish(self, story, draft):
+        meta, vector, explored, review, text = draft
+        db = self.db
+        db.write(
+            "delete from parts where story in (select id from stories where device=?)",
+            story["device"],
         )
-        return (
-            left,
-            part,
-            db.device(s.key),
-            story["topic"] + "。近期主题避免重复：" + recent,
-            history,
+        db.write(
+            "update stories set topic=?,metadata=?,vector=?,explored=?,review=? where id=?",
+            meta["title"],
+            json.dumps(meta, ensure_ascii=False),
+            json.dumps(vector),
+            explored,
+            review,
+            story["id"],
+        )
+        db.run(
+            "insert into parts(story,text,offset) values(?,?,0)",
+            [
+                (story["id"], chunk)
+                for chunk in bedtime.split_text(text)
+                if chunk.strip()
+            ],
         )
 
     async def narrate(self, s):
         while ctx := await self.db.tx(self.context, s):
-            left, p, d, topic, history = ctx
-            if p:
-                b = await asyncio.to_thread(self.db.load, p["audio"])
-                n = p["id"]
-                offset = p["offset"]
-            else:
-                text = "".join(
-                    [
-                        v
-                        async for v in self.cloud.chat(
-                            d, topic, [], (history, left / 32)
-                        )
-                    ]
+            story, part, d, left = ctx
+            if not part:
+                rows, previous = await self.db.tx(self.history, story)
+                try:
+                    draft = await bedtime.compose(self.cloud, d, story, rows, previous)
+                except ValueError:
+                    s.story = None
+                    return await self.db.tx(self.h.notice, s, "未生成合适的睡前内容")
+                await self.db.tx(self.publish, story, draft)
+                continue
+            audio = part["pcm"]
+            if part["audio"]:
+                audio = await asyncio.to_thread(self.db.load, part["audio"])
+            if not audio:
+                audio = b"".join(
+                    [chunk async for chunk in self.cloud.speak(d, part["text"])]
                 )
-                b = b"".join([v async for v in self.cloud.speak(d, text)])
-                ref = await asyncio.to_thread(self.db.save, b)
-                offset = 0
-                n = await self.db.tx(
-                    self.db.write,
-                    "insert into parts(story,text,offset,audio) values(?,?,0,?)",
-                    s.story,
-                    text,
-                    ref,
-                )
-            if offset < len(b):
-                await self.h.output(s, b[offset : offset + left], n)
-            if offset + left >= len(b):
+                require(audio and len(audio) <= 6400000 and not len(audio) % 2)
                 await self.db.tx(
-                    self.db.write, "update parts set audio=null where id=?", n
+                    self.db.write,
+                    "update parts set pcm=? where id=?",
+                    audio,
+                    part["id"],
                 )
+            offset = part["offset"] or 0
+            if offset >= len(audio):
+                await self.db.tx(self.complete, story["id"], part["id"])
+                continue
+            await self.h.output(
+                s,
+                audio[offset : offset + left],
+                part["id"],
+                offset + left >= len(audio),
+            )
+
+    def complete(self, story, part):
+        self.db.write("update parts set done=1,pcm=null,audio=null where id=?", part)
+        self.db.write(
+            "update stories set feedback=1 where id=? and feedback=0 and interacted=0 and not exists(select 1 from parts where story=? and done=0)",
+            story,
+            story,
+        )

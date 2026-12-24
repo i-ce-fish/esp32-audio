@@ -301,7 +301,7 @@
               `<label>${label}${['persona', 'memory'].includes(k) ? `<textarea name="${k}">${esc(d[k])}</textarea>` : `<input ${k==='voice'?'list="voices"':''} name="${k}" value="${esc(d[k])}">`}</label>`,
           )
           .join('') +
-        `<label>唤醒词 <select name="wake">${['关闭', '你好小智', '小爱同学'].map((word, i) => `<option value="${i}" ${d.wake === i ? 'selected' : ''}>${word}</option>`).join('')}</select></label>`;
+        `<label>唤醒词 <select name="wake">${['关闭', '你好小智', '小爱同学', '小滨小滨,小冰小冰', '小明同学'].map((word, i) => `<option value="${i}" ${d.wake === i ? 'selected' : ''}>${word}</option>`).join('')}</select></label>`;
       $('editor').showModal();
       $('cancel').onclick = () => $('editor').close();
       $('form').onsubmit = async (e) => {
