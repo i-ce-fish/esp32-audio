@@ -1,0 +1,1 @@
+set(PROJECT_VER "2.0.0")

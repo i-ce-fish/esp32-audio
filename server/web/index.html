@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>
+    听伴 · 设备管理
+  </title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: auto;
+      padding: 30px 5%;
+      max-width: 1200px;
+      background: #f4f5ef;
+      color: #17362f;
+      font: 15px/1.65 system-ui;
+    }
+    header,
+    .row {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    header {
+      justify-content: space-between;
+    }
+    h1 {
+      letter-spacing: 2px;
+    }
+    section,
+    article {
+      background: white;
+      border: 1px solid #dce3db;
+      border-radius: 18px;
+      padding: 22px;
+      margin-bottom: 16px;
+    }
+    h2,
+    h3 {
+      margin: 0 0 12px;
+    }
+    button,
+    input,
+    select,
+    textarea {
+      font: inherit;
+      border: 1px solid #cfdad2;
+      padding: 8px 12px;
+      border-radius: 9px;
+      max-width: 100%;
+    }
+    button {
+      background: #146654;
+      color: white;
+      cursor: pointer;
+      border: none;
+    }
+    button:disabled {
+      opacity: 0.45;
+    }
+    button.alt {
+      background: #edf2e9;
+      color: #215747;
+    }
+    small,
+    label {
+      color: #5c7268;
+    }
+    label {
+      display: block;
+      margin: 10px 0;
+    }
+    label input:not([type='checkbox']),
+    textarea {
+      display: block;
+      width: 100%;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+    }
+    #cards {
+      display: grid;
+      gap: 16px;
+      grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
+    }
+    #error {
+      color: #a24324;
+    }
+    p {
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+    details {
+      margin: 12px 0;
+    }
+    dialog {
+      width: 500px;
+      max-width: 95%;
+      border: 0;
+      border-radius: 16px;
+    }
+    #history section {
+      max-height: 390px;
+      overflow: auto;
+    }
+    #history p {
+      border-top: 1px solid #eee;
+      padding-top: 10px;
+    }
+    strong {
+      color: #b86322;
+    }
+    #key {
+      width: 300px;
+    }
+  </style>
+  <header>
+    <h1>听伴 <small>设备管理</small></h1>
+    <div id="login">
+      <input type="password" id="key" placeholder="管理员密钥" /> <button id="enter">登录</button>
+    </div>
+    <button id="logout" hidden>退出</button>
+  </header>
+  <p id="error" role="alert"></p>
+  <main hidden>
+    <p id="summary"></p>
+    <div id="cards"></div>
+    <section>
+      <h2>设备配对</h2>
+      <div class="row">
+        <select id="a"></select>
+        ↔
+        <select id="b"></select
+        ><button id="bind">绑定</button
+        ><select id="role">
+          <option>client1</option>
+          <option>client2</option></select
+        ><button class="alt" id="add">新增设备</button>
+      </div>
+    </section>
+    <section>
+      <h2>原声留言</h2>
+      <div class="row">
+        <select id="sender"></select
+        ><input id="when" type="datetime-local" /><button id="rec">开始录音</button
+        ><button id="send" disabled>发送</button>
+      </div>
+      <small id="hint">最长 60 秒 · 留空时间立即发送 · 使用浏览器所在时区</small>
+    </section>
+    <div id="history"></div>
+  </main>
+  <datalist id="voices"></datalist>
+  <dialog id="editor">
+    <form id="form">
+      <h2>设备设置</h2>
+      <div id="fields"></div>
+      <button>保存</button> <button class="alt" type="button" id="cancel">取消</button>
+    </form>
+  </dialog>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      main = document.querySelector('main');
+    let token = '',
+      devices = [],
+      recording = null,
+      pcm = null,
+      target = null;
+    const esc = (x) => String(x ?? '').replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
+    const date = (t) => new Date(t).toLocaleString();
+    const name = (id) => esc(devices.find((d) => d.id === id)?.name || '系统');
+    async function api(path, p) {
+      const r = await fetch('/' + path, {
+        method: p ? 'POST' : 'GET',
+        headers: { authorization: 'Bearer ' + token },
+        body: JSON.stringify(p),
+      });
+      const data = await r.json();
+      if (!r.ok) throw Error(data.error || '请求失败');
+      return data;
+    }
+    window.onunhandledrejection = (e) => {
+      $('error').textContent = e.reason.message;
+    };
+    async function action(path, p) {
+      await api(path, p);
+      $('error').textContent = '';
+      await refresh();
+    }
+    function options(id, list) {
+      const el = $(id),
+        old = el.value;
+      const html = list.map((d) => `<option value="${d.id}">${name(d.id)}</option>`).join('');
+      if (html !== el.innerHTML) {
+        el.innerHTML = html;
+        if (list.some((d) => d.id === old)) el.value = old;
+      }
+    }
+    async function refresh() {
+      const data = await api('state');
+      devices = data.devices;
+      $('voices').innerHTML = data.voices.map(v => `<option value="${esc(v)}"></option>`).join('');
+      main.hidden = false;
+      $('login').hidden = true;
+      $('logout').hidden = false;
+      $('summary').textContent =
+        `${devices.filter((d) => d.status !== '离线').length} 台在线 · ${data.ai ? '已配置云端密钥' : '尚未配置阿里云密钥'}`;
+      $('cards').innerHTML = devices
+        .map(
+          (d) =>
+            `<article><h3>${name(d.id)} · ${d.status}</h3><small>${d.role} ${d.protocol ? `· 协议 v${d.protocol}` : ''} / ${esc(d.version || '等待首次连接')}<br>${d.id}</small><p>${esc(d.model)} · ${esc(d.voice) || '<strong>未设置音色</strong>'}<br>联系人：${d.pair ? name(d.pair.a === d.id ? d.pair.b : d.pair.a) : '未绑定'}</p><div class="row"><button onclick="edit('${d.id}')">设置</button><button class="alt" onclick="ota('${d.id}')">升级</button>${d.pair ? `<button class="alt" onclick="unbind('${d.id}')">解绑</button>` : ''}</div></article>`,
+        )
+        .join('');
+      for (const id of ['a', 'b'])
+        options(
+          id,
+          devices.filter((d) => !d.pair && d.version),
+        );
+      options(
+        'sender',
+        devices.filter((d) => d.pair),
+      );
+      const section = (title, rows) =>
+        `<section><h3>${title}</h3>${rows.join('') || '<small>暂无记录</small>'}</section>`;
+      const opened = [...document.querySelectorAll('details[open]')].map((e) => e.id);
+      $('history').innerHTML =
+        section(
+          '留言',
+          data.messages.map(
+            (m) =>
+              `<p>${date(m.due)} · ${name(m.sender)} → ${name(m.recipient)} · ${{ pending: '待播', playing: '播放中', played: '已播放', cancelled: '已取消', revoked: '已撤回', interrupted: '被打断', unknown: '未确认', failed: '音频不可用' }[m.state]} ${m.state === 'pending' ? `<button onclick="action('cancel',{sender:'${m.sender}',id:${m.id}})">取消发送</button>` : ''}</p>`,
+          ),
+        ) +
+        section(
+          '睡前回顾',
+          data.stories.map(
+            (s) =>
+              `<details id="story${s.id}"><summary>${name(s.device)} · ${date(s.created)} · ${Math.floor(s.elapsed / 1000)} / ${Math.ceil(s.budget / 1000)} 秒</summary><p>${esc(s.topic)}\n${esc(s.body)}</p></details>`,
+          ),
+        ) +
+        section(
+          '通话',
+          data.calls.map(
+            (c) =>
+              `<p>${date(c.started)} · ${name(c.caller)} → ${name(c.callee)} · ${c.ended ? Math.floor((c.ended - c.started) / 1000) + ' 秒' : '进行中'}</p>`,
+          ),
+        ) +
+        section(
+          '运行日志',
+          data.logs.map((l) => `<p>${date(l.at)} · ${name(l.device)} · ${esc(l.event)}</p>`),
+        );
+      for (const id of opened) if ($(id)) $(id).open = true;
+    }
+    $('enter').onclick = async () => {
+      token = $('key').value.trim();
+      await refresh();
+      $('error').textContent = '';
+      $('key').value = '';
+      setInterval(refresh, 5000);
+    };
+    $('logout').onclick = () => location.reload();
+    $('bind').onclick = () => action('bind', { a: $('a').value, b: $('b').value });
+    $('add').onclick = async () => {
+      const d = await api('register', { role: $('role').value });
+      prompt('仅显示一次，请安全保存 DEVICE_TOKEN', d.token);
+      refresh();
+    };
+    function unbind(id) {
+      if (confirm('立即挂断并撤销待播留言？')) action('unbind', { id });
+    }
+    function ota(id) {
+      const device = devices.find(d => d.id === id);
+      if (device.protocol !== 2) return alert('旧版需有线写入身份分区，禁止直接跨代升级。');
+      if (device.role === 'client1' && !confirm('确认已完成 Client2 灰度和回退演练，批准更新 Client1？')) return;
+      const url = prompt('固件 HTTPS 地址');
+      if (url)
+        action('ota', { id, url, sha: prompt('SHA-256'), role: devices.find((d) => d.id === id).role });
+    }
+    function edit(id) {
+      const d = devices.find((x) => x.id === id);
+      $('fields').innerHTML =
+        Object.entries({
+          name: '名称',
+          persona: '人格',
+          memory: '长期记忆',
+          model: '对话模型',
+          voice: 'CosyVoice 音色 ID',
+          rate: '语速 0.5–2',
+          volume: '音量 0–90',
+        })
+          .map(
+            ([k, label]) =>
+              `<label>${label}${['persona', 'memory'].includes(k) ? `<textarea name="${k}">${esc(d[k])}</textarea>` : `<input ${k==='voice'?'list="voices"':''} name="${k}" value="${esc(d[k])}">`}</label>`,
+          )
+          .join('') +
+        `<label>唤醒词 <select name="wake">${['关闭', '你好小智', '小爱同学'].map((word, i) => `<option value="${i}" ${d.wake === i ? 'selected' : ''}>${word}</option>`).join('')}</select></label>`;
+      $('editor').showModal();
+      $('cancel').onclick = () => $('editor').close();
+      $('form').onsubmit = async (e) => {
+        e.preventDefault();
+        const p = Object.fromEntries(new FormData(e.target));
+        await action('config', { ...p, id, rate: +p.rate, volume: +p.volume, wake: +p.wake });
+        $('editor').close();
+      };
+    }
+    $('rec').onclick = async () => {
+      if (recording) {
+        recording.stop();
+        return;
+      }
+      const d = devices.find((x) => x.id === $('sender').value);
+      if (!d?.pair) throw Error('请先配对');
+      target = { id: d.id, pair: d.pair.id };
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const r = (recording = new MediaRecorder(stream)),
+        parts = [];
+      r.ondataavailable = (e) => parts.push(e.data);
+      $('rec').textContent = '停止录音';
+      $('send').disabled = $('sender').disabled = true;
+      const timer = setTimeout(() => r.stop(), 60000);
+      r.onstop = async () => {
+        clearTimeout(timer);
+        stream.getTracks().forEach((t) => t.stop());
+        recording = null;
+        $('rec').textContent = '开始录音';
+        const ctx = new OfflineAudioContext(1, 1, 16000);
+        const audio = await ctx.decodeAudioData(await new Blob(parts).arrayBuffer());
+        const samples = Int16Array.from(
+          audio.getChannelData(0).subarray(0, 960000),
+          (x) => 32767 * Math.max(-1, Math.min(1, x)),
+        );
+        let raw = '';
+        const bytes = new Uint8Array(samples.buffer);
+        for (let i = 0; i < bytes.length; i += 8192)
+          raw += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        pcm = btoa(raw);
+        $('send').disabled = false;
+        $('hint').textContent = `${name(target.id)} · 已录制 ${(samples.length / 16000).toFixed(1)} 秒`;
+      };
+      r.start();
+    };
+    $('send').onclick = async () => {
+      $('send').disabled = true;
+      await action('message', {
+        ...target,
+        audio: pcm,
+        due: $('when').value ? Date.parse($('when').value) : Date.now(),
+      });
+      pcm = null;
+      $('sender').disabled = false;
+      $('hint').textContent = '已提交';
+    };
+  </script>
+</html>

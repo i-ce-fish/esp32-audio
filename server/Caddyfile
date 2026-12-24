@@ -1,0 +1,12 @@
+{$AUDIO_DOMAIN} {
+    @device {
+        path /device
+        header Upgrade websocket
+    }
+    handle @device {
+        reverse_proxy gateway:8790
+    }
+    handle {
+        respond 404
+    }
+}

@@ -16,4 +16,8 @@ sdkconfig.client*
 __pycache__/
 .pytest_cache/
 .ruff_cache/
-client/upstream/
+server/releases/
+identity.*
+*.bin
+*.pem
+*.key

@@ -1,0 +1,50 @@
+# 听伴 · ESP32-S3 双设备助手
+
+微雪 ESP32-S3-AUDIO-Board，16 MB Flash、8 MB OPI PSRAM。`client/` 构建两个角色；`server/` 是单进程 Python 3.12 网关和中文 Web 管理台。设计依据：[产品 PRD](https://app.notion.com/p/4408f5193aae81e8af11db7a1528b655)、[迁移计划](architecture.md)。旧版源码单独保留在 `client/legacy` 和 `server/legacy`，基线标记 `legacy-v1`。旧版的说明仅供对照，不能拿旧烧写步骤直接安装 v2。
+
+**安全边界**：本次只开发、编译、在隔离库及回环端口测试。未烧写 Client1、未停止旧服务、未发布固件。自动接听前须获得双方同意。V1 可以继续连接新网关；v1 → v2 首次需要在备用设备有线写入身份，不能只更新应用。不要把两台设备的身份混用。
+
+## 本机服务
+
+```sh
+git submodule update --init --recursive
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r server/requirements.txt
+# 全新部署才复制示例；已有配置切勿覆盖
+[ -e server/.env ] || (umask 077; cp server/.env.example server/.env)
+[ -e client/.env ] || (umask 077; cp client/.env.example client/.env)
+# 完成下述配置后，从仓库根目录运行
+(cd server && ../.venv/bin/python -m app.main)
+```
+
+- `server/.env`：ADMIN_TOKEN、CLIENT1_TOKEN、CLIENT2_TOKEN 分别用 `openssl rand -hex 32` 生成，不共享。新安装的设备首次认证后才能绑定。已有系统要沿用原设备令牌和同一时刻的数据库副本。不要把新令牌当旧设备配置，否则会新增身份。Web 新增设备只显示一次令牌，通过 `client/.env` 的 DEVICE_TOKEN 指定；用完清空覆盖项。
+- 管理端只在 [本机 8791](http://127.0.0.1:8791) 开放。Mac 可用 `node --env-file=server/.env -p 'process.env.ADMIN_TOKEN' | pbcopy` 复制管理员令牌。选择两台均已上线过的未绑定设备，点击绑定；解绑立即终止通话并撤回旧关系中的待播留言。管理页还可直接录音、定时发送、取消、查看故事和通话、调音量、模型、人格、记忆、音色和唤醒词。
+- 设备入口 `/device` 默认 8790，`BIND` 指定监听地址。只允许在可信局域网使用 `DEV_LAN=1` 和 `ws://电脑局域网IP:8790/device`。运行前确认端口和 IP，**不要与旧网关同时接管设备**。隔离测试可覆盖 `ADMIN_PORT`、`DEVICE_PORT`，同时调整测试设备 ENDPOINT。
+- 本地开发配置已设为使用现有设备身份、数据库隔离副本和本地 Wi-Fi，管理密钥独立生成。若原服务还在使用，请在正式切换前重新备份并同步增量；本地快照不是实时副本。私密文件不进 Git，其他机器需自行配置。
+- 阿里云中国内地百炼：`DASHSCOPE_API_KEY`、`ASR_MODEL=paraformer-realtime-v2`、`MODEL=qwen-plus`、`TTS_MODEL=cosyvoice-v2`、`CLONE_VOICE` 填已获授权且与模型匹配的赠送者音色 ID；`DEFAULT_VOICE=longxiaochun_v2` 用于个人助手。`EXTRA_VOICES` 为逗号分隔的已有音色 ID。首次部署后按设备在后台修改。没有复刻音色时 Client1 不自动换成陌生音色。未配置云端时仍可用按键通话、按键录留言和 Web 留言。对话发送至云端，通话和原声留言不进入 ASR 或合成器。
+
+## 客户端
+
+使用 ESP-IDF **5.5.2**，先激活其 `export.sh`，确认 `idf.py --version`。`client/upstream` 是固定提交的 [小智 v2.2.6](https://github.com/78/xiaozhi-esp32/tree/49ac8a6da399f27a9546d4f73640b7f86c24bac6)，不是浮动 main。配置 `client/.env` 的 ENDPOINT。正式构建 `DEV_LAN=0` 强制 WSS，忽略预设 Wi-Fi。开发时可设 WIFI_SSID、WIFI_PASSWORD、WIFI2、PASS2。两种构建都把设备身份单独写入本机的 `identity.bin`，不写入应用。
+
+```sh
+client/build.sh client2 build
+client/build.sh client1 build
+```
+
+- `client/profiles/clientN.cmake` 分别指定版本。每个 `build-clientN/` 生成 `clientN.bin`、`manifest.json`、`identity.bin` 和 **私密** `identity.csv`。后两项仅用于该设备首次有线部署，不得公开或上传为 OTA。仅应用固件可用于同角色、同布局的 v2 OTA。`build.sh` 不会自动安装身份分区。不要仅用 `idf.py flash` 后就期待空白板能上线。
+- 首次安装仅限已备份、允许重置的备用板：检查角色、目标板、分区表、串口和身份一致。构建目录内的 `factory_args` 在 IDF 的 `flash_args` 基础上增加了 **0x9000 处的 identity.bin**。在对应的构建目录中用 `esptool.py --chip esp32s3 -p <备用板串口> write_flash @factory_args` 一次性写入引导、分区表、OTA 初始数据、应用、模型和身份。这个操作会覆盖 NVS 中的旧网络和身份。未启用 Flash 加密或 Secure Boot。当前唯一在线的 Client1 不执行此步骤。
+- 首次无网络或按住 BOOT 6 秒进入 `Audio-Setup`；密码见该设备本地 `identity.csv` 的 `setup` 行。连接后开 `http://192.168.4.1` 配 2.4 GHz。NVS Wi-Fi 优先，然后轮换两个开发预设。橙色未联网、紫红网关离线、暗青待机、青色聆听、黄色思考、蓝色播放、红色录留言、黄绿闪烁即将接通、绿色通话。
+- 短按或唤醒开始聆听、打断。停顿约 0.75 秒或短按提交；回复后继续聆听，20 秒超时。双击或说“打电话”拨号，双方提示后自动接通；仅按键主动挂断，意外掉线保留 10 秒。通话时不响应唤醒。长按约 1 秒松开录留言，再短按发送，最长 60 秒；也可说“明天晚上八点发留言”“取消留言”。语音定时按北京时间，网页按浏览器时区。
+- 仅 Client1：说“讲个睡前故事”“讲十分钟海边的故事”“换个故事”“慢一点”“停止”“接着讲”。默认 15 分钟、单次最多 30 分钟；换题不重置，按播放确认累计，来电后续播。故事按段落生成并保留文本和偏移；普通对话使用流式识别、增量生成、分句合成、分块播放。进度为扬声器写入回执，不是声学测量。
+
+## 测试与运维
+
+```sh
+# Node 22.18+ 用作旧版本黑盒对照
+npm --prefix server/legacy ci
+npm --prefix server/legacy test
+.venv/bin/python -m pytest -q server/tests
+```
+
+[协议和事件](server/PROTOCOL.md) · [部署、迁移与恢复](OPERATIONS.md)。模拟端点验证路由和状态，假云端验证控制流，均不代替实机听感、云端音色、真实时延或 OTA 断电验收。Client2 的摄像头、MCP、主动感知及主动交互不启用。

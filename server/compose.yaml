@@ -1,0 +1,33 @@
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      RELEASE_ONLY: "1"
+      ADMIN_BIND: 0.0.0.0
+      BIND: 0.0.0.0
+    volumes:
+      - ./releases:/srv/releases:ro
+      - ./data:/srv/data
+      - ./data/audio:/srv/data/audio
+    ports:
+      - '127.0.0.1:8791:8791'
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [gateway]
+    environment:
+      AUDIO_DOMAIN: ${AUDIO_DOMAIN:?Set AUDIO_DOMAIN}
+    ports: ['443:443', '80:80']
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/data
+      - config:/config
+volumes:
+  tls: {}
+  config: {}
