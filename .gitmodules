@@ -1,0 +1,3 @@
+[submodule "client/upstream"]
+	path = client/upstream
+	url = https://github.com/78/xiaozhi-esp32.git
