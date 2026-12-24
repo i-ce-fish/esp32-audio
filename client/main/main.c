@@ -1,10 +1,12 @@
 #include "audio.h"
 #include "frame.h"
 #include "discovery.h"
+#include "wake_prompt.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
 #include "esp_log.h"
+#include "freertos/semphr.h"
 #include "freertos/idf_additions.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -22,11 +24,14 @@ static atomic_uint stream, opus_stream;
 int encode_call(uint8_t *src, uint8_t *dst, bool reset);
 int decode_call(uint8_t *src, uint32_t n, uint8_t *dst, bool reset);
 static atomic_bool linked, muted, authenticated;
+static atomic_bool prompting;
 static TaskHandle_t connection_task;
 static esp_websocket_client_handle_t ws;
 static const esp_afe_sr_iface_t *afe;
 static esp_afe_sr_data_t *audio;
 static QueueHandle_t output;
+static SemaphoreHandle_t speaker_mutex;
+static SemaphoreHandle_t prompt_ready;
 static atomic_uint frames, fetched;
 
 static void start_audio_task(TaskFunction_t fn, const char *name, unsigned stack, int priority, int core) {
@@ -71,6 +76,24 @@ static void signal_event(const char *event, unsigned id) {
     int n = snprintf(text, sizeof text, "{\"event\":\"%s\",\"id\":%u}", event, id);
     esp_websocket_client_send_text(ws, text, n, 250);
 }
+static void play_audio(const void *data, int bytes) {
+    xSemaphoreTake(speaker_mutex, portMAX_DELAY);
+    play((void *)data, bytes);
+    xSemaphoreGive(speaker_mutex);
+}
+static void prompt(void *arg) {
+    for (;;) {
+        xSemaphoreTake(prompt_ready, portMAX_DELAY);
+        int mode = stream & 255;
+        if (linked && !muted && mode != CALL && mode != RECORD) {
+            xSemaphoreTake(speaker_mutex, portMAX_DELAY);
+            if (linked && !muted && (int)(stream & 255) != CALL && (int)(stream & 255) != RECORD)
+                play((void *)wake_prompt_pcm, (int)wake_prompt_pcm_bytes);
+            xSemaphoreGive(speaker_mutex);
+        }
+        atomic_store(&prompting, false);
+    }
+}
 static void feed(void *arg) {
     int bytes = afe->get_feed_chunksize(audio) * 4;
     int16_t *buf = malloc(bytes);
@@ -110,13 +133,21 @@ static void transmit(void *arg) {
             if ((mode == IDLE || mode == PLAY || mode == THINK) && wake &&
                 r->wakeup_state == WAKENET_DETECTED) {
                 int local = wake_local(wake);
-                if (r->wakenet_model_index == local && (local == 1 || dual_wake))
+                if (r->wakenet_model_index == local && (local == 1 || dual_wake) &&
+                    !atomic_load(&prompting)) {
+                    atomic_store(&prompting, true);
+                    xSemaphoreGive(prompt_ready);
                     signal_event("listen", id);
+                }
             }
             continue;
         }
         if (sent)
             continue;
+        if (mode == LISTEN && atomic_load(&prompting)) {
+            speech = silence = 0;
+            continue;
+        }
         if (mode == LISTEN) {
             if (r->vad_state == VAD_SPEECH) {
                 speech += r->data_size;
@@ -165,11 +196,11 @@ static void playback(void *arg) {
         if (reset) { last = p->id; seq = 0; }
         if (p->id == opus_stream) {
             int n = decode_call(p->pcm, p->n, (uint8_t *)decoded, reset);
-            if (n == 640 && stream == p->id && !muted) play(decoded, n);
+            if (n == 640 && stream == p->id && !muted) play_audio(decoded, n);
             continue;
         }
         if (p->n % 2) continue;
-        play(p->pcm, p->n);
+        play_audio(p->pcm, p->n);
         if ((p->id & 255) == PLAY && p->id == stream)
         {
             char text[96];
@@ -392,12 +423,16 @@ void app_main(void) {
     afe_config_free(cfg);
     output = xQueueCreate(12, sizeof(packet));
     assert(output);
+    speaker_mutex = xSemaphoreCreateMutex();
+    prompt_ready = xSemaphoreCreateBinary();
+    assert(speaker_mutex && prompt_ready);
     // NVS 写入需要内部 RAM 栈。
     ESP_ERROR_CHECK(xTaskCreate(connect_gateway, "gateway", 8192, NULL, 4, NULL) == pdPASS
                         ? ESP_OK : ESP_ERR_NO_MEM);
     start_audio_task(feed, "mic", 4096, 6, 0);
     start_audio_task(transmit, "uplink", 32768, 5, 1);
     start_audio_task(playback, "speaker", 24576, 5, tskNO_AFFINITY);
+    start_audio_task(prompt, "prompt", 8192, 5, tskNO_AFFINITY);
     esp_task_wdt_add(NULL);
     int last = -1;
     unsigned previous = 0, previous_fetch = 0;

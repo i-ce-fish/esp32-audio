@@ -13,7 +13,8 @@ extern "C" void start_codec(void *bus) {
                               AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,
                               AUDIO_INPUT_REFERENCE);
     codec->Start();
-    codec->SetInputGain(27);
+    // ES7210 上限；此前 27 dB 时实机通话电平偏低。
+    codec->SetInputGain(37.5);
     codec->EnableInput(true);
     codec->EnableOutput(true);
     esp_opus_enc_config_t enc = {.sample_rate = ESP_AUDIO_SAMPLE_RATE_16K,
