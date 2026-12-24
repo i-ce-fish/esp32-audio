@@ -27,7 +27,7 @@ python3.12 -m venv .venv
 
 ## 客户端
 
-使用 ESP-IDF **5.5.2**，先激活其 `export.sh`，确认 `idf.py --version`。`client/upstream` 是固定提交的 [小智 v2.2.6](https://github.com/78/xiaozhi-esp32/tree/49ac8a6da399f27a9546d4f73640b7f86c24bac6)，不是浮动 main。正式构建 `DEV_LAN=0` 通过 [公共配置](https://config.binyu.org/services.json) 获取入口，强制 WSS，忽略 `ENDPOINT` 和预设 Wi-Fi。仅 `DEV_LAN=1` 使用固定 `ENDPOINT`。开发时可设 WIFI_SSID、WIFI_PASSWORD、WIFI2、PASS2。两种构建都把设备身份单独写入本机的 `identity.bin`，不写入应用。
+使用 ESP-IDF **5.5.2**，先激活其 `export.sh`，确认 `idf.py --version`。`client/upstream` 是固定提交的 [小智 v2.2.6](https://github.com/78/xiaozhi-esp32/tree/49ac8a6da399f27a9546d4f73640b7f86c24bac6)，不是浮动 main。正式构建 `DEV_LAN=0` 通过 [公共配置](https://config.binyu.org/services.json) 获取入口，强制 WSS，忽略 `ENDPOINT` 和预设 Wi-Fi。仅 `DEV_LAN=1` 使用固定 `ENDPOINT`。开发时可设 WIFI_SSID、WIFI_PASSWORD、WIFI2、PASS2；固件内置 `HOMEWIFI` 作为后备网络，NVS 配网和设备身份中的 Wi-Fi 优先。设备令牌和身份仍单独写入本机的 `identity.bin`，不写入应用；内置后备 Wi-Fi 的密码会出现在应用固件和 OTA 镜像中，不能当作秘密。
 
 ```sh
 client/build.sh client2 build
@@ -36,8 +36,8 @@ client/build.sh client1 build
 
 - `client/profiles/clientN.cmake` 分别指定版本。每个 `build-clientN/` 生成 `clientN.bin`、`manifest.json`、`identity.bin` 和 **私密** `identity.csv`。后两项仅用于该设备首次有线部署，不得公开或上传为 OTA。仅应用固件可用于同角色、同布局的 v2 OTA；唤醒词模型位于 model 分区，新增或切换模型组需同时烧录模型分区。`build.sh` 不会自动安装身份分区。不要仅用 `idf.py flash` 后就期待空白板能上线。
 - 首次安装仅限已备份、允许重置的备用板：检查角色、目标板、分区表、串口和身份一致。构建目录内的 `factory_args` 在 IDF 的 `flash_args` 基础上增加了 **0x9000 处的 identity.bin**。在对应的构建目录中用 `esptool.py --chip esp32s3 -p <备用板串口> write_flash @factory_args` 一次性写入引导、分区表、OTA 初始数据、应用、模型和身份。这个操作会覆盖 NVS 中的旧网络和身份。未启用 Flash 加密或 Secure Boot。当前唯一在线的 Client1 不执行此步骤。
-- 首次无网络或按住 BOOT 6 秒进入 `Audio-Setup`；密码见该设备本地 `identity.csv` 的 `setup` 行。连接后开 `http://192.168.4.1` 配 2.4 GHz。NVS Wi-Fi 优先，然后轮换两个开发预设。橙色未联网、紫红网关离线、暗青待机、青色聆听、黄色思考、蓝色播放、红色录留言、黄绿闪烁即将接通、绿色通话。
-- 短按或唤醒开始聆听、打断；语音唤醒后先本地播报“我在”。停顿约 0.75 秒或短按提交；回复后继续聆听，20 秒超时。双击或说“打电话”拨号，双方提示后自动接通；仅按键主动挂断，意外掉线保留 10 秒。通话时不响应唤醒。长按约 1 秒松开录留言，再短按发送，最长 60 秒；也可说“明天晚上八点发留言”“取消留言”。语音定时按北京时间，网页按浏览器时区。
+- 首次无网络，或未连接网关时按住任意实体按键（BOOT、KEY1–KEY3）6 秒进入 `Audio-Setup`；密码见该设备本地 `identity.csv` 的 `setup` 行。连接后开 `http://192.168.4.1` 配 2.4 GHz。NVS Wi-Fi 优先，然后轮换设备身份中的开发预设，最后回退到固件内置的 `HOMEWIFI`。橙色未联网、紫红网关离线、暗青待机、青色聆听、黄色思考、蓝色播放、红色录留言、黄绿闪烁即将接通、绿色通话。
+- BOOT、KEY1、KEY2、KEY3 功能相同。短按或唤醒开始聆听、打断；语音唤醒后先本地播报“我在”。停顿约 0.75 秒或短按提交；回复后继续聆听，20 秒超时。双击或说“打电话”拨号，双方提示后自动接通；仅按键主动挂断，意外掉线保留 10 秒。通话时不响应唤醒。长按约 1.5 秒开始录留言，松开即结束并发送，最长 60 秒；也可说“明天晚上八点发留言”“取消留言”。语音定时按北京时间，网页按浏览器时区。
 - 仅 Client1 支持睡前模式。说“开启睡前模式”直接开讲，也可说“讲十分钟海边的故事”。默认 15 分钟，最多 25 分钟，按每分钟约 180 字和当前语速估算，讲完或到时自动停止。
 - 插问会简答后续播，来电结束自动恢复。“慢一点”从下次合成生效。“停止”后可说“接着讲”，“重讲”从头播，“续写”生成下一篇。“换一个”或“我不喜欢”会重新选题，按默认或新指定的时长重新计时。
 - 每连续 4 次自动选题至少探索 1 次。明确评价权重为 ±4，换篇为 −1，无互动自然播完为 +1，每个标签弱反馈合计限制在 ±2。创作建议与偏好分开记录。选题默认使用百炼 text-embedding-v4，可用 EMBEDDING_URL 覆盖同一密钥所属工作空间的接口，失败时退回标题与摘要去重。

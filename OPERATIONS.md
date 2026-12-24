@@ -3,7 +3,7 @@
 ## 固件与依赖
 
 - [小智 ESP32 v2.2.6](https://github.com/78/xiaozhi-esp32/tree/49ac8a6da399f27a9546d4f73640b7f86c24bac6) 作为固定提交的 Git 子模块，直接编译 AudioCodec、BoxAudioCodec 和 Settings，使用微雪板型配置。此版本要求 ESP-IDF ≥5.5.2。分发时须遵守各组件和模型的许可证。
-- 无屏板型启用功放、灯环、BOOT 和双工编解码器，不初始化相机、LCD、官方云激活、遥测或 MQTT。音频采用 16 kHz，ESP-SR AFE 负责 AEC、VAD 和唤醒。通话按 20 ms 组包，双方均协商支持时使用 Opus。
+- 无屏板型启用功放、灯环、BOOT 与 TCA9555 扩展的 KEY1–KEY3 和双工编解码器，不初始化相机、LCD、官方云激活、遥测或 MQTT。音频采用 16 kHz，ESP-SR AFE 负责 AEC、VAD 和唤醒。通话按 20 ms 组包，双方均协商支持时使用 Opus。固件内置 `HOMEWIFI` 后备网络；NVS 配网和设备身份中的 Wi-Fi 优先，后备密码位于应用镜像中。
 
 ## 数据与备份
 

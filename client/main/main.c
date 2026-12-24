@@ -54,6 +54,19 @@ typedef struct {
     uint8_t pcm[3200];
 } packet;
 static int64_t ms(void) { return esp_timer_get_time() / 1000; }
+// Smooth 0→255→0 breath, 3 s per full cycle, with smoothstep easing.
+static unsigned breath_level(int64_t elapsed) {
+    const unsigned period = 3000, half = period / 2;
+    unsigned phase = elapsed % period;
+    unsigned x = (phase < half ? phase : period - phase) * 255 / half;
+    return x * x * (765 - 2 * x) / 65025;
+}
+static uint32_t scale_rgb(uint32_t rgb, unsigned level) {
+    unsigned r = ((rgb >> 16) & 255) * level / 255;
+    unsigned g = ((rgb >> 8) & 255) * level / 255;
+    unsigned b = (rgb & 255) * level / 255;
+    return (r << 16) | (g << 8) | b;
+}
 static int default_wake(void) {
     return strcmp(ROLE_NAME, "client1") == 0 ? 3 : 4;
 }
@@ -311,39 +324,63 @@ static void receive(void *arg, esp_event_base_t base, int32_t event, void *ptr) 
     cJSON_Delete(j);
 }
 static void buttons(void) {
-    static int64_t down, click;
-    static bool held;
+    static int64_t down, click, finish_at;
+    static bool consumed, recording, finish_pending;
     int64_t now = ms();
     unsigned id = stream;
     int mode = id & 255;
+    // A very short hold can release before the gateway's RECORD state arrives.
+    if (finish_pending) {
+        if (!linked || now >= finish_at)
+            finish_pending = false;
+        else if (mode == RECORD) {
+            signal_event("finish", id);
+            finish_pending = false;
+            click = 0;
+        }
+    }
     if (pressed()) {
         if (!down) {
             down = now;
-            held = false;
+            consumed = false;
+            recording = false;
         }
-        if (!held && now - down > 50 && (mode == CALL || mode == RING || mode == HOLD)) {
+        if (!consumed && now - down > 50 && (mode == CALL || mode == RING || mode == HOLD)) {
             muted = true;
             signal_event("hangup", id);
-            held = true;
+            consumed = true;
             click = 0;
         }
-        if (!held && now - down > 6000) {
-            held = true;
+        if (!consumed && linked && now - down >= 1500) {
+            signal_event("record", id);
+            consumed = recording = true;
+            click = 0;
+        }
+        // Recording needs the gateway. Without a link, keep the original setup gesture.
+        if (!consumed && !linked && now - down >= 6000) {
+            consumed = true;
             provision();
             light(0x1c1204);
+            click = 0;
         }
     } else if (down) {
-        if (!held && now - down > 35) {
-            if (now - down > 850) {
-                signal_event("record", id);
-                click = 0;
-            } else if (click) {
+        if (recording) {
+            recording = false;
+            if (mode == RECORD) {
+                signal_event("finish", id);
+            } else {
+                finish_pending = true;
+                finish_at = now + 5000;
+            }
+        } else if (!consumed && now - down > 35) {
+            if (click) {
                 signal_event("dial", id);
                 click = 0;
             } else
                 click = now;
         }
         down = 0;
+        consumed = false;
     } else if (click && now - click > 350) {
         signal_event(mode == RECORD || mode == LISTEN ? "finish" : "listen", id);
         click = 0;
@@ -437,22 +474,27 @@ void app_main(void) {
     int last = -1;
     unsigned previous = 0, previous_fetch = 0;
     bool valid = false;
-    int64_t changed = 0, health = 0;
-    // Used in bed: dim warm colours only, steady light, never blinking.
-    const uint32_t colors[] = {0x050403, 0x0e0b06, 0x120e08, 0x161006, 0x100c08,
+    int64_t changed = 0, health = 0, breath_at = 0;
+    // Bedtime: dim warm colours. IDLE/PLAY are halved; THINK/RING breathe slowly.
+    const uint32_t colors[] = {0x030202, 0x0e0b06, 0x120e08, 0x161006, 0x080604,
                                0x0c0a08, 0x241c0a, 0x100a04, 0x18140c, 0x1a1408};
     while (1) {
         unsigned id = stream;
         int mode = id & 255;
         int state = !online ? -2 : !linked ? -1 : mode;
+        int64_t now = ms();
+        bool breathing = state == THINK || state == RING;
         if (last != state) {
             last = state;
-            changed = ms();
-            light(!online ? 0x1c0a02 : !linked ? 0x160e04 : colors[mode]);
+            changed = breath_at = now;
+            if (!breathing)
+                light(!online ? 0x1c0a02 : !linked ? 0x160e04 : colors[mode]);
         }
-        if (mode == RING && ms() - changed > 1300) {
+        if (breathing)
+            light(scale_rgb(colors[state], breath_level(now - breath_at)));
+        if (mode == RING && now - changed > 1300) {
             signal_event("ready", id);
-            changed = ms();
+            changed = now;
         }
         if (mode == UPDATE) {
             esp_task_wdt_delete(NULL);

@@ -17,6 +17,14 @@ volatile bool online;
 char device_token[129];
 static char setup_password[13];
 
+// Built-in fallback for an unprovisioned or disconnected device. This password
+// is readable in app/OTA images; NVS and per-device identity take priority.
+#define FIRMWARE_WIFI_SSID "HOMEWIFI"
+#define FIRMWARE_WIFI_PASSWORD "HOMEWIFI0727"
+#define NET_COUNT (sizeof nets / sizeof nets[0])
+// Keep the three-slot on-disk layout so app-only OTA rollback remains compatible.
+#define STORED_NET_COUNT (NET_COUNT - 1)
+
 // Per-unit credentials live in NVS and survive app-only OTA.
 static void identity_string(nvs_handle_t h, const char *name, char *out, size_t size, bool required) {
     esp_err_t err = nvs_get_str(h, name, out, &size);
@@ -24,17 +32,25 @@ static void identity_string(nvs_handle_t h, const char *name, char *out, size_t 
     ESP_ERROR_CHECK(err);
 }
 static volatile bool ap;
-static wifi_config_t nets[3];
+static wifi_config_t nets[4];
 static int index_now, failures;
 static nvs_handle_t store;
 static esp_timer_handle_t retry;
+static int next_network(void) {
+    for (int i = 1; i <= (int)NET_COUNT; i++) {
+        int candidate = (index_now + i) % (int)NET_COUNT;
+        if (nets[candidate].sta.ssid[0])
+            return candidate;
+    }
+    return -1;
+}
 static void connect_next(void *arg) {
     if (ap || online)
         return;
     if (++failures % 2 == 0) {
-        do {
-            index_now = (index_now + 1) % 3;
-        } while (!nets[index_now].sta.ssid[0]);
+        int next = next_network();
+        if (next >= 0)
+            index_now = next;
     }
     esp_wifi_set_config(WIFI_IF_STA, &nets[index_now]);
     esp_wifi_connect();
@@ -81,7 +97,8 @@ static esp_err_t save(httpd_req_t *r) {
     bool ok = setnet(0, cJSON_GetStringValue(cJSON_GetArrayItem(j, 0)),
                      cJSON_GetStringValue(cJSON_GetArrayItem(j, 1)));
     cJSON_Delete(j);
-    if (!ok || nvs_set_blob(store, "wifi", nets, sizeof(wifi_config_t)) || nvs_commit(store))
+    if (!ok || nvs_set_blob(store, "wifi", nets, sizeof(wifi_config_t) * STORED_NET_COUNT) ||
+        nvs_commit(store))
         return httpd_resp_send_500(r);
     httpd_resp_sendstr(r, "OK");
     vTaskDelay(500);
@@ -113,7 +130,8 @@ void provision(void) {
 void network_init(void) {
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(nvs_open("audio", NVS_READWRITE, &store));
-    size_t size = sizeof(wifi_config_t);
+    memset(nets, 0, sizeof nets);
+    size_t size = sizeof(wifi_config_t) * STORED_NET_COUNT;
     if (nvs_get_blob(store, "wifi", nets, &size) != ESP_OK)
         index_now = 1;
     nvs_handle_t identity;
@@ -130,6 +148,7 @@ void network_init(void) {
         setnet(i, ssid, password);
     }
     nvs_close(identity);
+    setnet((int)NET_COUNT - 1, FIRMWARE_WIFI_SSID, FIRMWARE_WIFI_PASSWORD);
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     esp_netif_create_default_wifi_sta();
@@ -146,8 +165,11 @@ void network_init(void) {
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "ntp.aliyun.com");
     esp_sntp_init();
-    if (!nets[index_now].sta.ssid[0])
-        index_now = 2;
+    if (!nets[index_now].sta.ssid[0]) {
+        int next = next_network();
+        if (next >= 0)
+            index_now = next;
+    }
     if (!nets[index_now].sta.ssid[0])
         provision();
     else

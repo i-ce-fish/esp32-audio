@@ -1,4 +1,4 @@
-"""Describe a role build, refusing to publish an image containing credentials."""
+"""Describe a role build, refusing to publish per-device credentials."""
 
 import hashlib
 import json
@@ -22,6 +22,7 @@ def manifest(role):
     if meta["project_name"] != role or len(image) > 0x600000:
         raise ValueError("Unexpected role or partition overflow")
     token = cfg.get("DEVICE_TOKEN") or env("../server/.env")[role.upper() + "_TOKEN"]
+    # The shared fallback Wi-Fi is intentionally built in; per-device values are not.
     for value in (token, cfg.get("WIFI_PASSWORD"), cfg.get("PASS2")):
         if value and len(value) >= 8 and value.encode() in image:
             raise ValueError("Credential detected in app image")

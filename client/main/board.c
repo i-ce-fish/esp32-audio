@@ -9,6 +9,7 @@
 #include "esp_log.h"
 
 static led_strip_handle_t leds;
+static i2c_master_dev_handle_t expander;
 #include "config.h"
 void start_codec(void *bus);
 void light(uint32_t rgb) {
@@ -16,7 +17,18 @@ void light(uint32_t rgb) {
         led_strip_set_pixel(leds, i, rgb >> 16, (rgb >> 8) & 255, rgb & 255);
     led_strip_refresh(leds);
 }
-bool pressed(void) { return !gpio_get_level(BOOT_BUTTON_GPIO); }
+// KEY1-KEY3 are active-low inputs on TCA9555 port 1 bits 1-3.
+static bool expander_pressed(void) {
+    if (!expander)
+        return false;
+    uint8_t reg = 1, in;
+    if (i2c_master_transmit_receive(expander, &reg, 1, &in, 1, 50) != ESP_OK)
+        return false;
+    return (in & 0x0e) != 0x0e;
+}
+bool pressed(void) {
+    return !gpio_get_level(BOOT_BUTTON_GPIO) || expander_pressed();
+}
 void board_init(void) {
     gpio_config_t key = {.pin_bit_mask = 1, .mode = GPIO_MODE_INPUT, .pull_up_en = 1};
     ESP_ERROR_CHECK(gpio_config(&key));
@@ -32,15 +44,15 @@ void board_init(void) {
                                    .glitch_ignore_cnt = 7,
                                    .flags.enable_internal_pullup = true};
     ESP_ERROR_CHECK(i2c_new_master_bus(&cfg, &bus));
-    // TCA9555 P10 drives PA enable. Preserve unrelated pins.
-    i2c_master_dev_handle_t pa;
+    // TCA9555 P10 drives PA enable. P11-P13 are active-low KEY1-KEY3 inputs.
+    // Preserve unrelated pins.
     i2c_device_config_t io = {.device_address = 0x20, .scl_speed_hz = 100000};
-    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &io, &pa));
+    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &io, &expander));
     for (uint8_t reg = 3; reg <= 7; reg += 4) {
         uint8_t w[2] = {reg, 0};
-        ESP_ERROR_CHECK(i2c_master_transmit_receive(pa, w, 1, w + 1, 1, 250));
-        w[1] = reg == 3 ? w[1] | 1 : w[1] & ~1;
-        ESP_ERROR_CHECK(i2c_master_transmit(pa, w, 2, 250));
+        ESP_ERROR_CHECK(i2c_master_transmit_receive(expander, w, 1, w + 1, 1, 250));
+        w[1] = reg == 3 ? w[1] | 1 : (w[1] | 0x0e) & ~1;
+        ESP_ERROR_CHECK(i2c_master_transmit(expander, w, 2, 250));
     }
     start_codec(bus);
 }
