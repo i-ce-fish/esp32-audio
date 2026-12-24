@@ -8,6 +8,9 @@ from .storage import now, require
 
 IDLE, LISTEN, CALL, RECORD, PLAY, THINK, RING, HOLD, NOTICE, UPDATE = range(10)
 LABELS = "待机 聆听 通话 录留言 播放 思考 来电 通话重连 提示 升级".split()
+WINDOW = 4  # frames sent ahead of the last acknowledgement
+STALL = 1500  # ms without progress before unconfirmed frames are sent again
+RESENDS = 3  # fruitless resends in a row before the track is left to time out
 
 
 @dataclass(eq=False)
@@ -58,6 +61,8 @@ class Track:
     part: int | None = None
     sent: int = 0
     ack: int = 0
+    repeats: int = 0
+    stalls: int = 0
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -267,22 +272,49 @@ class Hub:
 
     def pump(self, s):
         t = s.track
-        while t.sent < t.ack + 4 and t.sent * 3200 < len(t.data):
+        while t.sent < t.ack + WINDOW and t.sent * 3200 < len(t.data):
             s.media(t.data[t.sent * 3200 : (t.sent + 1) * 3200])
             t.sent += 1
 
+    def resend(self, s, time):
+        """Send the unconfirmed frames again: a frame the device never got, or an ack it
+        never sent, must not leave the track waiting until it times out."""
+        t = s.track
+        total = -(-len(t.data) // 3200)
+        if t.stalls >= RESENDS or t.ack >= total:
+            return False
+        t.stalls += 1
+        s.time = time
+        for i in range(t.ack, min(t.ack + WINDOW, total)):
+            s.media(t.data[i * 3200 : (i + 1) * 3200])
+            t.repeats += 1
+        return True
+
     def ack(self, s, seq):
         t = s.track
-        if not t or t.ack >= t.sent or (s.v2 and seq != t.ack + 1):
+        if not t or t.ack * 3200 >= len(t.data):
             return
+        if s.v2:
+            # seq counts the frames the device has played, so a lost ack arrives as a gap
+            if type(seq) is not int or seq <= t.ack or seq > t.sent + t.repeats:
+                return
+        elif t.ack >= t.sent:
+            return
+        else:
+            seq = t.ack + 1
+        before = min(t.ack * 3200, len(t.data))
+        t.ack = seq
+        t.stalls = 0
         s.time = now()
-        t.ack += 1
-        n = min(t.ack * 3200, len(t.data))
-        size = n - (t.ack - 1) * 3200
-        if t.part:
-            self.db.write("update parts set offset=offset+? where id=?", size, t.part)
+        n = min(seq * 3200, len(t.data))
+        if t.part and n > before:
             self.db.write(
-                "update stories set elapsed=elapsed+? where id=?", size / 32, s.story
+                "update parts set offset=offset+? where id=?", n - before, t.part
+            )
+            self.db.write(
+                "update stories set elapsed=elapsed+? where id=?",
+                (n - before) / 32,
+                s.story,
             )
         if n < len(t.data):
             return self.pump(s)
@@ -380,6 +412,8 @@ class Hub:
             age = time - s.time
             if s.mode == RECORD and age >= 60000:
                 self.finish(s)
+            elif s.mode == PLAY and s.track and age > STALL and self.resend(s, time):
+                pass
             elif age > {NOTICE: 3000, LISTEN: 20000, THINK: 155000, PLAY: 8000}.get(
                 s.mode, float("inf")
             ):

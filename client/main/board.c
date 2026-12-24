@@ -23,7 +23,7 @@ void board_init(void) {
     led_strip_config_t strip = {.strip_gpio_num = BUILTIN_LED_GPIO, .max_leds = 6};
     led_strip_rmt_config_t rmt = {.resolution_hz = 10000000};
     ESP_ERROR_CHECK(led_strip_new_rmt_device(&strip, &rmt, &leds));
-    light(0x150500);
+    light(0x140e06);
     i2c_master_bus_handle_t bus;
     i2c_master_bus_config_t cfg = {.i2c_port = 0,
                                    .clk_source = I2C_CLK_SRC_DEFAULT,

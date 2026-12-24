@@ -1,8 +1,11 @@
 #include "audio.h"
+#include "frame.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
 #include "esp_log.h"
+#include "freertos/idf_additions.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_crt_bundle.h"
 #include "esp_afe_sr_models.h"
@@ -22,7 +25,17 @@ static esp_websocket_client_handle_t ws;
 static const esp_afe_sr_iface_t *afe;
 static esp_afe_sr_data_t *audio;
 static QueueHandle_t output;
-static volatile int frames;
+static atomic_uint frames, fetched;
+
+static void start_audio_task(TaskFunction_t fn, const char *name, unsigned stack, int priority, int core) {
+    BaseType_t result = xTaskCreatePinnedToCore(fn, name, stack, NULL, priority, NULL, core);
+    if (result != pdPASS) {
+        ESP_LOGW("audio", "%s: internal stack allocation failed (%u bytes), using PSRAM", name, stack);
+        result = xTaskCreatePinnedToCoreWithCaps(fn, name, stack, NULL, priority, NULL, core,
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    ESP_ERROR_CHECK(result == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+}
 static atomic_int wake = 1;
 static bool dual_wake;
 static char ota_url[512], ota_sha[65];
@@ -61,7 +74,10 @@ static void transmit(void *arg) {
         unsigned id = stream;
         afe_fetch_result_t *r = afe->fetch(audio);
         if (!r || r->data_size <= 0 || r->data_size > afe->get_fetch_chunksize(audio) * 2 ||
-            r->ret_value == ESP_FAIL || id != stream || !linked || muted)
+            r->ret_value == ESP_FAIL)
+            continue;
+        fetched++;
+        if (id != stream || !linked || muted)
             continue;
         int mode = id & 255;
         if (last != id) {
@@ -137,34 +153,45 @@ static void playback(void *arg) {
         {
             char text[96];
             int n = snprintf(text, sizeof text, "{\"event\":\"ack\",\"id\":%u,\"seq\":%u}", (unsigned)p->id, ++seq);
-            esp_websocket_client_send_text(ws, text, n, 250);
+            if (esp_websocket_client_send_text(ws, text, n, 250) < 0)
+                ESP_LOGW("ws", "ack %u not sent", seq);
         }
     }
 }
 static void receive(void *arg, esp_event_base_t base, int32_t event, void *ptr) {
     static packet p;
+    static uint8_t raw[3204], msg[2048];
+    static int raw_len = -1, msg_len = -1;
     esp_websocket_event_data_t *d = ptr;
     if (event == WEBSOCKET_EVENT_DISCONNECTED) {
         linked = false;
         stream = 0;
+        raw_len = msg_len = -1;
         xQueueReset(output);
         ESP_LOGW("ws", "offline");
         return;
     }
-    if (event != WEBSOCKET_EVENT_DATA || !d->data_len || d->data_len != d->payload_len)
+    if (event != WEBSOCKET_EVENT_DATA || !d->data_len)
         return;
-    if (d->op_code == 2 && d->data_len > 4 && d->data_len <= 3204) {
-        memcpy(&p.id, d->data_ptr, 4);
-        p.n = d->data_len - 4;
+    // A frame can arrive as several events; keep its chunks until the payload is complete.
+    if (d->op_code == 2) {
+        int size = collect(raw, (int)sizeof raw, &raw_len, d->payload_offset, d->data_len, d->payload_len, d->data_ptr);
+        if (size <= 4)
+            return;
+        memcpy(&p.id, raw, 4);
+        p.n = size - 4;
         if (p.id != stream)
             return;
-        memcpy(p.pcm, d->data_ptr + 4, p.n);
+        memcpy(p.pcm, raw + 4, p.n);
         xQueueSend(output, &p, 0);
         return;
     }
     if (d->op_code != 1)
         return;
-    cJSON *j = cJSON_ParseWithLength(d->data_ptr, d->data_len);
+    int length = collect(msg, (int)sizeof msg, &msg_len, d->payload_offset, d->data_len, d->payload_len, d->data_ptr);
+    if (!length)
+        return;
+    cJSON *j = cJSON_ParseWithLength((const char *)msg, length);
     if (!j)
         return;
     cJSON *v = cJSON_GetObjectItem(j, "volume"), *w = cJSON_GetObjectItem(j, "wake"),
@@ -227,7 +254,7 @@ static void buttons(void) {
         if (!held && now - down > 6000) {
             held = true;
             provision();
-            light(0x160016);
+            light(0x1c1204);
         }
     } else if (down) {
         if (!held && now - down > 35) {
@@ -281,15 +308,17 @@ void app_main(void) {
     ws = esp_websocket_client_init(&conf);
     assert(ws);
     esp_websocket_register_events(ws, WEBSOCKET_EVENT_ANY, receive, NULL);
-    xTaskCreatePinnedToCore(feed, "mic", 4096, NULL, 6, NULL, 0);
-    xTaskCreatePinnedToCore(transmit, "uplink", 32768, NULL, 5, NULL, 1);
-    xTaskCreate(playback, "speaker", 24576, NULL, 5, NULL);
+    start_audio_task(feed, "mic", 4096, 6, 0);
+    start_audio_task(transmit, "uplink", 32768, 5, 1);
+    start_audio_task(playback, "speaker", 24576, 5, tskNO_AFFINITY);
     esp_task_wdt_add(NULL);
-    int last = -1, previous = 0;
+    int last = -1;
+    unsigned previous = 0, previous_fetch = 0;
     bool started = false, valid = false;
     int64_t changed = 0, health = 0;
-    const uint32_t colors[] = {0x000404, 0x002020, 0x002000, 0x220000, 0x04041a,
-                               0x131000, 0x182000, 0x200a00, 0x200002, 0x120022};
+    // Used in bed: dim warm colours only, steady light, never blinking.
+    const uint32_t colors[] = {0x050403, 0x0e0b06, 0x120e08, 0x161006, 0x100c08,
+                               0x0c0a08, 0x241c0a, 0x100a04, 0x18140c, 0x1a1408};
     while (1) {
         if (online && !started) {
             ESP_ERROR_CHECK(esp_websocket_client_start(ws));
@@ -301,10 +330,8 @@ void app_main(void) {
         if (last != state) {
             last = state;
             changed = ms();
-            light(!online ? 0x130300 : !linked ? 0x12000a : colors[mode]);
+            light(!online ? 0x1c0a02 : !linked ? 0x160e04 : colors[mode]);
         }
-        if (mode == RING)
-            light(((ms() - changed) / 180) % 2 ? 0x220f00 : 0x003800);
         if (mode == RING && ms() - changed > 1300) {
             signal_event("ready", id);
             changed = ms();
@@ -321,14 +348,18 @@ void app_main(void) {
         buttons();
         if (ms() - health > 2000) {
             health = ms();
-            if (frames != previous) {
+            unsigned in = frames, out = fetched;
+            if (in != previous && out != previous_fetch) {
                 esp_task_wdt_reset();
-                previous = frames;
+            } else {
+                ESP_LOGE("audio", "stalled: feed=%u fetch=%u", in, out);
             }
-            if (!valid && linked && frames > 150) {
+            previous = in;
+            previous_fetch = out;
+            if (!valid && linked && in > 150 && out > 0) {
                 esp_ota_mark_app_valid_cancel_rollback();
                 valid = true;
-                ESP_LOGI("health", "ready frames=%d", frames);
+                ESP_LOGI("health", "ready feed=%u fetch=%u", in, out);
             }
             if (!valid && ms() > 90000) {
                 esp_ota_img_states_t check;
