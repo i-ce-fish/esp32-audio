@@ -1,5 +1,0 @@
-dependencies:
-  espressif/esp_codec_dev: "1.4.0"
-  espressif/led_strip: "3.0.3"
-  espressif/esp-sr: "2.1.5"
-  espressif/esp_websocket_client: "^1.4.0"

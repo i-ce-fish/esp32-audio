@@ -1,8 +1,8 @@
-# 听伴 · ESP32-S3 双设备助手
+# 好好睡觉 · ESP32-S3 双设备助手
 
-微雪 ESP32-S3-AUDIO-Board，16 MB Flash、8 MB OPI PSRAM。`client/` 构建两个角色；`server/` 是单进程 Python 3.12 网关和中文 Web 管理台。设计依据：[产品 PRD](https://app.notion.com/p/4408f5193aae81e8af11db7a1528b655)、[迁移计划](architecture.md)。旧版源码单独保留在 `client/legacy` 和 `server/legacy`，基线标记 `legacy-v1`。旧版的说明仅供对照，不能拿旧烧写步骤直接安装 v2。
+微雪 ESP32-S3-AUDIO-Board，16 MB Flash、8 MB OPI PSRAM。`client/` 构建两个角色；`server/` 是单进程 Python 3.12 网关和中文 Web 管理台。设计依据：[产品 PRD](https://app.notion.com/p/4408f5193aae81e8af11db7a1528b655)、[系统架构](architecture.md)。
 
-**安全边界**：本次只开发、编译、在隔离库及回环端口测试。未烧写 Client1、未停止旧服务、未发布固件。自动接听前须获得双方同意。V1 可以继续连接新网关；v1 → v2 首次需要在备用设备有线写入身份，不能只更新应用。不要把两台设备的身份混用。
+**安全边界**：自动接听前须获得双方同意。首次安装必须有线写入设备身份，不可只更新应用。不要把两台设备的身份混用。
 
 ## 本机服务
 
@@ -19,7 +19,7 @@ python3.12 -m venv .venv
 
 - `server/.env`：ADMIN_TOKEN、CLIENT1_TOKEN、CLIENT2_TOKEN 分别用 `openssl rand -hex 32` 生成，不共享。新安装的设备首次认证后才能绑定。已有系统要沿用原设备令牌和同一时刻的数据库副本。不要把新令牌当旧设备配置，否则会新增身份。Web 新增设备只显示一次令牌，通过 `client/.env` 的 DEVICE_TOKEN 指定；用完清空覆盖项。
 - 管理端只在 [本机 8791](http://127.0.0.1:8791) 开放。Mac 可用 `node --env-file=server/.env -p 'process.env.ADMIN_TOKEN' | pbcopy` 复制管理员令牌。选择两台均已上线过的未绑定设备，点击绑定；解绑立即终止通话并撤回旧关系中的待播留言。管理页还可直接录音、定时发送、取消、查看故事和通话、调音量、模型、人格、记忆、音色和唤醒词。
-- 设备入口 `/device` 默认 8790，`BIND` 指定监听地址。只允许在可信局域网使用 `DEV_LAN=1` 和 `ws://电脑局域网IP:8790/device`。运行前确认端口和 IP，**不要与旧网关同时接管设备**。隔离测试可覆盖 `ADMIN_PORT`、`DEVICE_PORT`，同时调整测试设备 ENDPOINT。
+- 设备入口 `/device` 默认 8790，`BIND` 指定监听地址。只允许在可信局域网使用 `DEV_LAN=1` 和 `ws://电脑局域网IP:8790/device`。运行前确认端口和 IP，同一设备只接入一个网关。隔离测试可覆盖 `ADMIN_PORT`、`DEVICE_PORT`，同时调整测试设备 ENDPOINT。
 - 本地开发配置已设为使用现有设备身份、数据库隔离副本和本地 Wi-Fi，管理密钥独立生成。若原服务还在使用，请在正式切换前重新备份并同步增量；本地快照不是实时副本。私密文件不进 Git，其他机器需自行配置。
 - 阿里云中国内地百炼：`DASHSCOPE_API_KEY`、`ASR_MODEL=paraformer-realtime-v2`、`MODEL=qwen-plus`、`TTS_MODEL=cosyvoice-v2`、`CLONE_VOICE` 填已获授权且与模型匹配的赠送者音色 ID；`DEFAULT_VOICE=longxiaochun_v2` 用于个人助手。`EXTRA_VOICES` 为逗号分隔的已有音色 ID。首次部署后按设备在后台修改。没有复刻音色时 Client1 不自动换成陌生音色。未配置云端时仍可用按键通话、按键录留言和 Web 留言。对话发送至云端，通话和原声留言不进入 ASR 或合成器。
 
@@ -41,10 +41,7 @@ client/build.sh client1 build
 ## 测试与运维
 
 ```sh
-# Node 22.18+ 用作旧版本黑盒对照
-npm --prefix server/legacy ci
-npm --prefix server/legacy test
 .venv/bin/python -m pytest -q server/tests
 ```
 
-[协议和事件](server/PROTOCOL.md) · [部署、迁移与恢复](OPERATIONS.md)。模拟端点验证路由和状态，假云端验证控制流，均不代替实机听感、云端音色、真实时延或 OTA 断电验收。Client2 的摄像头、MCP、主动感知及主动交互不启用。
+[协议和事件](server/PROTOCOL.md) · [部署与恢复](OPERATIONS.md)。模拟端点验证路由和状态，假云端验证控制流，均不代替实机听感、云端音色、真实时延或 OTA 断电验收。Client2 的摄像头、MCP、主动感知及主动交互不启用。

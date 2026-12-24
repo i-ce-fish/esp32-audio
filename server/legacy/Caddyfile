@@ -1,8 +1,0 @@
-{$AUDIO_DOMAIN} {
-    handle /device {
-        reverse_proxy 127.0.0.1:8790
-    }
-    handle {
-        respond 404
-    }
-}

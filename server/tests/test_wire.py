@@ -1,11 +1,10 @@
-"""Replay the same v1 exchange over actual TCP sockets on ephemeral loopback ports."""
+"""Exercise supported device protocol combinations over loopback TCP sockets."""
 
 import asyncio
 import base64
 import json
 import os
 import secrets
-import subprocess
 import sys
 from pathlib import Path
 
@@ -14,10 +13,6 @@ import pytest
 import websockets
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = """import {app} from './legacy/app.mjs';
-const a=app(':memory:',process.env);
-for(const s of [a.ui,a.gateway])await new Promise(r=>s.listen(0,'127.0.0.1',r));
-console.log(a.ui.address().port,a.gateway.address().port);"""
 PY = """from app.main import create
 import os,sys,uvicorn,asyncio,socket
 async def launch():
@@ -33,17 +28,13 @@ asyncio.run(launch())"""
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("versions", ["node", "11", "12", "22"])
+@pytest.mark.parametrize("versions", ["11", "12", "22"])
 async def test_wire(tmp_path, versions):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR")}
     env["ADMIN_TOKEN"] = secrets.token_hex(32)
-    args = (
-        ["node", "--input-type=module", "-e", NODE]
-        if versions == "node"
-        else [sys.executable, "-c", PY, str(tmp_path / "wire.db")]
-    )
+    args = [sys.executable, "-c", PY, str(tmp_path / "wire.db")]
     proc = await asyncio.create_subprocess_exec(
-        *args, cwd=ROOT, env=env, stdout=subprocess.PIPE
+        *args, cwd=ROOT, env=env, stdout=asyncio.subprocess.PIPE
     )
     try:
         async with asyncio.timeout(120):
