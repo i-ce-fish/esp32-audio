@@ -258,6 +258,42 @@ async def test_interrupt(room):
     assert task.cancelled() and not a.buf and a.mode == CALL
 
 
+@pytest.mark.asyncio
+async def test_remove(room):
+    h, (a, b, *_) = room
+    db = h.db
+    await bind(h, a, b)
+    await call(h, a, b)
+    p = (await db.tx(db.peer, a.key))[0]
+    await db.tx(db.message, b.key, p, now() + 60000, db.save(bytes(3200)))
+    await db.tx(
+        db.write, "insert into stories(device,topic) values(?,?)", a.key, "海边"
+    )
+    await db.tx(db.write, "insert into parts(story,text) values(1,?)", "海浪")
+    await db.tx(
+        db.write, "insert into turns(device,question,answer) values(?,?,?)", a.key, "q", "a"
+    )
+    await db.tx(h.remove, a.key)
+    assert a.key not in h.users and b.key in h.users
+    assert b.mode == IDLE and not b.call and not a.call
+    for q in (
+        "select * from devices where id=?",
+        "select * from stories where device=?",
+        "select * from parts where story in (select id from stories where device=?)",
+        "select * from turns where device=?",
+        "select * from calls where caller=? or callee=?",
+        "select * from pairs where a=? or b=?",
+        "select * from messages where sender=? or recipient=?",
+        "select * from logs where device=?",
+    ):
+        assert await db.tx(db.rows, q, *([a.key] * q.count("?"))) == []
+    assert await db.tx(db.one, "select * from logs where device is null and event like '删除设备%'")
+    await db.tx(h.detach, a)
+    assert a.key not in h.users
+    with pytest.raises(ValueError):
+        await db.tx(h.remove, a.key)
+
+
 def test_timers():
     assert (
         budget("讲故事") == 900000
@@ -384,6 +420,38 @@ def test_config(api):
     p.pop("pair")
     assert api.post("/config", json=p).status_code == 200
     assert sum(x["model"] == "test" for x in api.get("/state").json()["devices"]) == 1
+
+
+def test_delete(api):
+    k, h = register(api)
+    other, _ = register(api)
+    with api.websocket_connect("/ws/device", headers=h) as w:
+        w.receive_json()
+        w.receive_json()
+        assert api.post("/delete", json={"id": k}).status_code == 200
+        with pytest.raises(WebSocketDisconnect):
+            while True:
+                w.receive_json()
+    devices = api.get("/state").json()["devices"]
+    assert [d["id"] for d in devices] == [other] and devices[0]["manual"]
+    with (
+        pytest.raises(WebSocketDisconnect),
+        api.websocket_connect("/ws/device", headers=h),
+    ):
+        pass
+    assert api.post("/delete", json={"id": k}).status_code == 400
+
+
+def test_delete_provisioned(tmp_path):
+    with mock.patch.dict(os.environ, {"CLIENT1_TOKEN": "e" * 32}):
+        ui, _ = create(tmp_path / "test.db", make_auth())
+        with TestClient(ui) as c:
+            assert sign_in(c).status_code == 303
+            d = c.get("/state").json()["devices"]
+            assert len(d) == 1 and not d[0]["manual"]
+            r = c.post("/delete", json={"id": d[0]["id"]})
+            assert r.status_code == 400 and "手动" in r.json()["error"]
+            assert len(c.get("/state").json()["devices"]) == 1
 
 
 def test_ota(api):

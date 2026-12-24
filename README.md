@@ -17,7 +17,7 @@ python3.12 -m venv .venv
 (cd server && ../.venv/bin/python -m app.main)
 ```
 
-- `server/.env`：CLIENT1_TOKEN、CLIENT2_TOKEN 分别用 `openssl rand -hex 32` 生成，不共享。新安装的设备首次认证后才能绑定。已有系统要沿用原设备令牌和同一时刻的数据库副本。不要把新令牌当旧设备配置，否则会新增身份。Web 新增设备只显示一次令牌，通过 `client/.env` 的 DEVICE_TOKEN 指定；用完清空覆盖项。
+- `server/.env`：CLIENT1_TOKEN、CLIENT2_TOKEN 分别用 `openssl rand -hex 32` 生成，不共享。新安装的设备首次认证后才能绑定。已有系统要沿用原设备令牌和同一时刻的数据库副本。不要把新令牌当旧设备配置，否则会新增身份。Web 新增设备只显示一次令牌，通过 `client/.env` 的 DEVICE_TOKEN 指定；用完清空覆盖项。令牌丢失或设备作废时，在设备卡片上点"删除"：令牌立即失效，配对、留言、通话、故事和日志一并删除，留言音频在网关下次重启时清理。按 `CLIENT1_TOKEN`、`CLIENT2_TOKEN` 自动注册的设备不能删除，要移除先清空 `.env` 中对应令牌并重启网关。
 - 管理台用 Casdoor 登录，只放行 `CASDOOR_ALLOWED_USER`（默认 libinyu），其他账号一律拒绝，原管理员密钥已停用。在 Casdoor 应用中登记回调地址 `https://ADMIN_DOMAIN/auth/callback`（本机调试可另加 `http://127.0.0.1:8791/auth/callback` 并设置 `CASDOOR_REDIRECT_URI`），填好 `CASDOOR_CLIENT_ID`、`CASDOOR_CLIENT_SECRET`。会话保存在进程内，12 小时后或重启后需重新登录。选择两台均已上线过的未绑定设备，点击绑定；解绑立即终止通话并撤回旧关系中的待播留言。管理页还可直接录音、定时发送、取消、查看故事和通话、调音量、模型、人格、记忆、音色和唤醒词。
 - 管理端默认 [本机 8791](http://127.0.0.1:8791)，公网与设备入口共用 `AUDIO_DOMAIN`（`ADMIN_DOMAIN` 填相同值），Caddy 把 `/device` 之外的路径转给管理台。未配置 Casdoor 登录时管理台返回 503，设备入口照常工作。
 - 设备入口 `/device` 默认 8790，`BIND` 指定监听地址。只允许在可信局域网使用 `DEV_LAN=1` 和 `ws://电脑局域网IP:8790/device`。运行前确认端口和 IP，同一设备只接入一个网关。隔离测试可覆盖 `ADMIN_PORT`、`DEVICE_PORT`，同时调整测试设备 ENDPOINT。

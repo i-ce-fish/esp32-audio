@@ -99,6 +99,8 @@ def create(path, auth=None, cloud=None):
                 m = await ws.receive()
                 if m["type"] == "websocket.disconnect":
                     return
+                if hub.users.get(s.key) is not s:
+                    return
                 if (b := m.get("bytes")) is not None:
                     await hub.binary(s, b)
                 else:
@@ -210,12 +212,14 @@ def create(path, auth=None, cloud=None):
 
     def snapshot():
         devices = []
-        for r in db.rows("select id from devices"):
+        provisioned = db.provisioned()
+        for r in db.rows("select id,credential from devices"):
             k = r["id"]
             s = hub.users.get(k)
             devices.append(
                 dict(
                     **db.device(k),
+                    manual=r["credential"] not in provisioned,
                     protocol=(2 if s.v2 else 1) if s and s.out is not None else None,
                     pair=db.pair(k),
                     status=LABELS[s.mode] if s and s.out is not None else "离线",
@@ -263,6 +267,8 @@ def create(path, auth=None, cloud=None):
             db.bind(p["a"], p["b"])
         elif action == "unbind":
             hub.unbind(k)
+        elif action == "delete":
+            hub.remove(k)
         elif action == "message":
             db.message(k, p["pair"], p.get("due", now()), p["audio"])
         elif action == "cancel":
@@ -355,8 +361,15 @@ def create(path, auth=None, cloud=None):
             OverflowError,
             RecursionError,
             FileNotFoundError,
-        ):
-            return JSONResponse({"error": "请求参数无效、设备忙或绑定已变更"}, 400)
+        ) as e:
+            return JSONResponse(
+                {
+                    "error": str(e)
+                    if action == "delete"
+                    else "请求参数无效、设备忙或绑定已变更"
+                },
+                400,
+            )
 
     def validate_pair(p):
         require(db.peer(p["id"])[0] == p["pair"])

@@ -178,6 +178,40 @@ class Storage:
             "无法取消",
         )
 
+    def provisioned(self):
+        """Credential digests that the environment re-registers on every start."""
+        return {
+            digest(t.encode())
+            for role in ("CLIENT1", "CLIENT2")
+            if (t := os.getenv(role + "_TOKEN"))
+        }
+
+    def delete(self, k):
+        """Remove a manually added device together with everything that references it."""
+        d = self.one("select id,name,credential from devices where id=?", k)
+        require(
+            d and d["credential"] not in self.provisioned(),
+            "只能删除手动新增的设备",
+        )
+        self.write(
+            "delete from parts where story in (select id from stories where device=?)",
+            k,
+        )
+        self.write("delete from stories where device=?", k)
+        self.write("delete from turns where device=?", k)
+        self.write(
+            "delete from messages where sender=? or recipient=? or pair in (select id from pairs where a=? or b=?)",
+            k,
+            k,
+            k,
+            k,
+        )
+        self.write("delete from calls where caller=? or callee=?", k, k)
+        self.write("delete from pairs where a=? or b=?", k, k)
+        self.write("delete from logs where device=?", k)
+        self.write("delete from devices where id=?", k)
+        self.log(None, "删除设备 " + d["name"])
+
     def save(self, data):
         require(0 < len(data) <= 6400000 and not len(data) % 2, "音频长度无效")
         name = digest(data)

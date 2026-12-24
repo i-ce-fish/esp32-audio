@@ -63,6 +63,10 @@
       background: #edf2e9;
       color: #215747;
     }
+    button.danger {
+      background: #f6e7e1;
+      color: #a24324;
+    }
     small,
     label {
       color: #5c7268;
@@ -207,7 +211,7 @@
       $('cards').innerHTML = devices
         .map(
           (d) =>
-            `<article><h3>${name(d.id)} · ${d.status}</h3><small>${d.role} ${d.protocol ? `· 协议 v${d.protocol}` : ''} / ${esc(d.version || '等待首次连接')}<br>${d.id}</small><p>${esc(d.model)} · ${esc(d.voice) || '<strong>未设置音色</strong>'}<br>联系人：${d.pair ? name(d.pair.a === d.id ? d.pair.b : d.pair.a) : '未绑定'}</p><div class="row"><button onclick="edit('${d.id}')">设置</button><button class="alt" onclick="ota('${d.id}')">升级</button>${d.pair ? `<button class="alt" onclick="unbind('${d.id}')">解绑</button>` : ''}</div></article>`,
+            `<article><h3>${name(d.id)} · ${d.status}</h3><small>${d.role} ${d.protocol ? `· 协议 v${d.protocol}` : ''} / ${esc(d.version || '等待首次连接')}<br>${d.id}</small><p>${esc(d.model)} · ${esc(d.voice) || '<strong>未设置音色</strong>'}<br>联系人：${d.pair ? name(d.pair.a === d.id ? d.pair.b : d.pair.a) : '未绑定'}</p><div class="row"><button onclick="edit('${d.id}')">设置</button><button class="alt" onclick="ota('${d.id}')">升级</button>${d.pair ? `<button class="alt" onclick="unbind('${d.id}')">解绑</button>` : ''}${d.manual ? `<button class="danger" onclick="remove('${d.id}')">删除</button>` : ''}</div></article>`,
         )
         .join('');
       for (const id of ['a', 'b'])
@@ -262,6 +266,15 @@
     };
     function unbind(id) {
       if (confirm('立即挂断并撤销待播留言？')) action('unbind', { id });
+    }
+    function remove(id) {
+      const d = devices.find((x) => x.id === id);
+      if (
+        confirm(
+          `删除 ${d.name}？令牌立即失效，配对、留言、通话、故事和日志一并删除，不可恢复。`,
+        )
+      )
+        action('delete', { id });
     }
     function ota(id) {
       const device = devices.find(d => d.id === id);

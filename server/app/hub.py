@@ -143,6 +143,8 @@ class Hub:
         return s
 
     def detach(self, s):
+        if self.users.get(s.key) is not s:
+            return
         s.out = None
         self.db.log(s.key, "离线")
         if s.call:
@@ -203,6 +205,23 @@ class Hub:
                     self.end(s.call)
                 if s.mode == RECORD or (s.track and s.track.msg):
                     self.state(s, IDLE)
+
+    def remove(self, k):
+        """Forget a deleted device: end its call, close its socket and settle its peer."""
+        p = self.db.pair(k)
+        to = (p["b"] if k == p["a"] else p["a"]) if p else None
+        self.db.delete(k)
+        s = self.users.pop(k, None)
+        if s:
+            if s.call:
+                self.end(s.call)
+            self.state(s, IDLE)
+            if s.out is not None:
+                s.send(None)
+            s.out = None
+        if to and (o := self.users.get(to)) and o.out is not None:
+            if o.mode == RECORD or (o.track and o.track.msg):
+                self.state(o, IDLE)
 
     def record(self, s, due):
         s.pair = self.db.peer(s.key)[0]
