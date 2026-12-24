@@ -18,6 +18,11 @@
 #include "esp_task_wdt.h"
 #include "cJSON.h"
 
+#ifdef DIAG_CAPTURE
+#include "driver/usb_serial_jtag.h"
+void diag_set_input_gain(float gain);
+#endif
+
 // The low byte selects the media path. Every state change gets a new stream ID.
 enum { IDLE, LISTEN, CALL, RECORD, PLAY, THINK, RING, HOLD, NOTICE, UPDATE };
 static atomic_uint stream, opus_stream;
@@ -29,7 +34,22 @@ static TaskHandle_t connection_task;
 static esp_websocket_client_handle_t ws;
 static const esp_afe_sr_iface_t *afe;
 static esp_afe_sr_data_t *audio;
-static QueueHandle_t output;
+static QueueHandle_t output, mic_uplink;
+static int mic_samples;
+enum { MIC_QUEUE_DEPTH = 6 };
+typedef struct {
+    uint32_t id;
+    int16_t pcm[];
+} mic_frame;
+
+static bool raw_mic_mode(unsigned id) {
+    int mode = id & 255;
+    return mode == RECORD || mode == CALL;
+}
+
+static size_t mic_frame_bytes(void) {
+    return sizeof(uint32_t) + mic_samples * sizeof(int16_t);
+}
 static SemaphoreHandle_t speaker_mutex;
 static SemaphoreHandle_t prompt_ready;
 static atomic_uint frames, fetched;
@@ -107,42 +127,192 @@ static void prompt(void *arg) {
         atomic_store(&prompting, false);
     }
 }
-static void feed(void *arg) {
-    int bytes = afe->get_feed_chunksize(audio) * 4;
-    int16_t *buf = malloc(bytes);
-    assert(buf);
+
+#ifdef DIAG_CAPTURE
+static void diag_send(const void *data, size_t size) {
+    static const char hex[] = "0123456789abcdef";
+    const uint8_t *p = data;
+    char buf[4096];
+    while (size) {
+        size_t n = size > 2048 ? 2048 : size;
+        for (size_t i = 0; i < n; i++) {
+            buf[2 * i] = hex[p[i] >> 4];
+            buf[2 * i + 1] = hex[p[i] & 15];
+        }
+        fwrite(buf, 1, 2 * n, stdout);
+        fflush(stdout);
+        p += n;
+        size -= n;
+    }
+}
+static int16_t *diag_raw, *diag_afe;
+static size_t diag_raw_n, diag_afe_n, diag_raw_cap, diag_afe_cap;
+static atomic_bool diag_save, diag_stop;
+static void diag_feed(void *arg) {
+    ESP_LOGI("diag", "feed start");
+    int feed = afe->get_feed_chunksize(audio);
+    int bytes = feed * 4;
+    int16_t *in = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!in) {
+        ESP_LOGE("diag", "feed no mem");
+        vTaskDelete(NULL);
+    }
+    ESP_LOGI("diag", "feed running");
     for (;;) {
+        if (atomic_load(&diag_stop))
+            break;
+        capture(in, bytes);
+        if (atomic_load(&diag_save) && diag_raw_n < diag_raw_cap)
+            for (int j = 0; j < feed; j++)
+                diag_raw[diag_raw_n++] = in[2 * j];
+        afe->feed(audio, in);
+    }
+    vTaskDelete(NULL);
+}
+static void diag_capture(void) {
+    ESP_LOGI("diag", "capture init");
+    int feed = afe->get_feed_chunksize(audio);
+    int fetch = afe->get_fetch_chunksize(audio);
+    int frame_ms = feed * 1000 / 16000;
+    int settle = 8000 / frame_ms;
+    int frames = 2000 / frame_ms;
+    diag_raw_cap = (size_t)frames * feed;
+    diag_afe_cap = (size_t)frames * fetch;
+    diag_raw = heap_caps_malloc(diag_raw_cap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    diag_afe = heap_caps_malloc(diag_afe_cap * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!diag_raw || !diag_afe) {
+        diag_send("DIAG_ALLOC_FAIL\n", 16);
+        for (;;)
+            vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGI("diag", "buffers %u/%u", (unsigned)diag_raw_cap, (unsigned)diag_afe_cap);
+    atomic_store(&diag_save, false);
+    atomic_store(&diag_stop, false);
+    BaseType_t task_rc = xTaskCreatePinnedToCore(diag_feed, "diagfeed", 8192, NULL, 6, NULL, 0);
+    ESP_LOGI("diag", "feed task rc=%d", (int)task_rc);
+    for (int i = 0; i < settle; i++) {
+        afe->fetch(audio);
+        if (i == 0)
+            ESP_LOGI("diag", "settle first fetch");
+    }
+    ESP_LOGI("diag", "settled");
+    atomic_store(&diag_save, true);
+    for (int i = 0; i < frames; i++) {
+        afe_fetch_result_t *r = afe->fetch_with_delay(audio, pdMS_TO_TICKS(500));
+        if (r && r->data_size > 0) {
+            size_t n = (size_t)r->data_size / sizeof(int16_t);
+            if (n > diag_afe_cap - diag_afe_n)
+                n = diag_afe_cap - diag_afe_n;
+            memcpy(diag_afe + diag_afe_n, r->data, n * sizeof(int16_t));
+            diag_afe_n += n;
+        }
+    }
+    atomic_store(&diag_save, false);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    ESP_LOGI("diag", "captured raw=%u afe=%u", (unsigned)diag_raw_n, (unsigned)diag_afe_n);
+    esp_log_level_set("*", ESP_LOG_NONE);
+    printf("\nDSH_DIAG_BEGIN\nRAW %u\n", (unsigned)(diag_raw_n * 2));
+    fflush(stdout);
+    diag_send(diag_raw, diag_raw_n * sizeof(int16_t));
+    printf("\nAFE %u\n", (unsigned)(diag_afe_n * 2));
+    fflush(stdout);
+    diag_send(diag_afe, diag_afe_n * sizeof(int16_t));
+    printf("\nDSH_PHASE_END\nDSH_DIAG_DONE\n");
+    fflush(stdout);
+    atomic_store(&diag_stop, true);
+    for (;;)
+        vTaskDelay(pdMS_TO_TICKS(1000));
+}
+#endif
+
+static void feed(void *arg) {
+    int bytes = mic_samples * 2 * sizeof(int16_t);
+    int16_t *buf = calloc(1, bytes);
+    mic_frame *p = malloc(mic_frame_bytes());
+    assert(buf && p);
+    for (;;) {
+        unsigned id = stream;
         capture(buf, bytes);
+        // MR: take only the microphone channel, before AFE can add a Nyquist tone.
+        if (raw_mic_mode(id) && linked && !muted && id == stream) {
+            p->id = id;
+            for (int i = 0; i < mic_samples; i++)
+                p->pcm[i] = buf[2 * i];
+            // Never let a slow network block capture or AFE feeding.
+            xQueueSend(mic_uplink, p, 0);
+        }
         afe->feed(audio, buf);
         frames++;
     }
 }
+
+static bool can_send_mic(uint32_t id) {
+    return linked && !muted && id == stream;
+}
+
+static void send_raw_mic(const mic_frame *p) {
+    static uint32_t last;
+    static int used;
+    static bool reset;
+    static uint8_t raw[640] __attribute__((aligned(4))), compressed[1280];
+    uint32_t id = p->id;
+    if (!can_send_mic(id))
+        return;
+    if (id != opus_stream) {
+        esp_websocket_client_send_bin(ws, (const char *)p, mic_frame_bytes(), 100);
+        return;
+    }
+    if (last != id) {
+        last = id;
+        used = 0;
+        reset = true;
+    }
+    memcpy(compressed, &id, sizeof id);
+    const uint8_t *src = (const uint8_t *)p->pcm;
+    int bytes = mic_samples * sizeof(int16_t);
+    for (int pos = 0; pos < bytes;) {
+        int n = bytes - pos;
+        if (n > 640 - used) n = 640 - used;
+        memcpy(raw + used, src + pos, n);
+        used += n;
+        pos += n;
+        if (used == 640) {
+            int len = encode_call(raw, compressed + sizeof id, reset);
+            used = 0;
+            reset = false;
+            if (len > 0 && can_send_mic(id))
+                esp_websocket_client_send_bin(ws, (const char *)compressed, len + sizeof id, 100);
+        }
+    }
+}
+
 static void transmit(void *arg) {
     unsigned last = 0;
     int speech = 0, silence = 0;
-    bool sent = false, reset = true;
-    static uint8_t raw[640] __attribute__((aligned(4))), compressed[1280];
-    int used = 0;
-    uint8_t *buf = malloc(4 + afe->get_fetch_chunksize(audio) * 2);
-    assert(buf);
+    bool sent = false;
+    int fetch_bytes = afe->get_fetch_chunksize(audio) * sizeof(int16_t);
+    uint8_t *buf = malloc(4 + fetch_bytes);
+    mic_frame *p = malloc(mic_frame_bytes());
+    assert(buf && p);
     for (;;) {
+        for (int i = 0; i < MIC_QUEUE_DEPTH && xQueueReceive(mic_uplink, p, 0); i++)
+            send_raw_mic(p);
         unsigned id = stream;
-        afe_fetch_result_t *r = afe->fetch(audio);
-        if (!r || r->data_size <= 0 || r->data_size > afe->get_fetch_chunksize(audio) * 2 ||
-            r->ret_value == ESP_FAIL)
+        // Keep AFE warm and monitor its health, but don't use its output for calls or messages.
+        afe_fetch_result_t *r = raw_mic_mode(id)
+            ? afe->fetch_with_delay(audio, pdMS_TO_TICKS(50)) : afe->fetch(audio);
+        if (!r || r->data_size <= 0 || r->data_size > fetch_bytes || r->ret_value == ESP_FAIL)
             continue;
         fetched++;
-        if (id != stream || !linked || muted)
+        if (raw_mic_mode(id) || !can_send_mic(id))
             continue;
         int mode = id & 255;
         if (last != id) {
             last = id;
-            used = 0;
-            reset = true;
             speech = silence = 0;
             sent = false;
         }
-        if (mode != CALL && mode != RECORD && mode != LISTEN) {
+        if (mode != LISTEN) {
             if ((mode == IDLE || mode == PLAY || mode == THINK) && wake &&
                 r->wakeup_state == WAKENET_DETECTED) {
                 int local = wake_local(wake);
@@ -157,38 +327,18 @@ static void transmit(void *arg) {
         }
         if (sent)
             continue;
-        if (mode == LISTEN && atomic_load(&prompting)) {
+        if (atomic_load(&prompting)) {
             speech = silence = 0;
             continue;
         }
-        if (mode == LISTEN) {
-            if (r->vad_state == VAD_SPEECH) {
-                speech += r->data_size;
-                silence = 0;
-            } else
-                silence += r->data_size;
-            if (speech >= 4800 && silence >= 24000) {
-                sent = true;
-                signal_event("finish", id);
-                continue;
-            }
-        }
-        if (mode == CALL && opus_stream == id) {
-            memcpy(compressed, &id, 4);
-            for (int pos = 0; pos < r->data_size;) {
-                int n = r->data_size - pos;
-                if (n > 640 - used) n = 640 - used;
-                memcpy(raw + used, (uint8_t *)r->data + pos, n);
-                used += n;
-                pos += n;
-                if (used == 640) {
-                    int len = encode_call(raw, compressed + 4, reset);
-                    used = 0;
-                    reset = false;
-                    if (len > 0 && id == stream && !muted)
-                        esp_websocket_client_send_bin(ws, (char *)compressed, len + 4, 100);
-                }
-            }
+        if (r->vad_state == VAD_SPEECH) {
+            speech += r->data_size;
+            silence = 0;
+        } else
+            silence += r->data_size;
+        if (speech >= 4800 && silence >= 24000) {
+            sent = true;
+            signal_event("finish", id);
             continue;
         }
         memcpy(buf, &id, 4);
@@ -351,7 +501,7 @@ static void buttons(void) {
             consumed = true;
             click = 0;
         }
-        if (!consumed && linked && now - down >= 1500) {
+        if (!consumed && linked && now - down >= 750) {
             signal_event("record", id);
             consumed = recording = true;
             click = 0;
@@ -428,8 +578,12 @@ static void connect_gateway(void *arg) {
 }
 
 void app_main(void) {
+#ifdef DIAG_CAPTURE
+    board_init();
+#else
     network_init();
     board_init();
+#endif
     srmodel_list_t *models = esp_srmodel_init("model");
     assert(models && models->num);
     afe_config_t *cfg = afe_config_init("MR", models, AFE_TYPE_SR, AFE_MODE_LOW_COST);
@@ -458,8 +612,15 @@ void app_main(void) {
     audio = afe->create_from_config(cfg);
     assert(audio);
     afe_config_free(cfg);
+#ifdef DIAG_CAPTURE
+    diag_capture();
+#endif
+    mic_samples = afe->get_feed_chunksize(audio);
+    // Raw PCM frames must fit the same gateway limit as playback PCM.
+    assert(mic_samples > 0 && mic_samples <= sizeof(((packet *)0)->pcm) / sizeof(int16_t));
+    mic_uplink = xQueueCreate(MIC_QUEUE_DEPTH, mic_frame_bytes());
     output = xQueueCreate(12, sizeof(packet));
-    assert(output);
+    assert(mic_uplink && output);
     speaker_mutex = xSemaphoreCreateMutex();
     prompt_ready = xSemaphoreCreateBinary();
     assert(speaker_mutex && prompt_ready);

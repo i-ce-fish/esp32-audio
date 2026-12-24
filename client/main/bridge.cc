@@ -52,3 +52,9 @@ extern "C" int decode_call(uint8_t *src, uint32_t n, uint8_t *dst, bool reset) {
     esp_audio_dec_info_t info = {};
     return esp_opus_dec_decode(decoder,&in,&out,&info)==ESP_AUDIO_ERR_OK ? out.decoded_size : 0;
 }
+
+extern "C" void diag_set_input_gain(float gain) {
+    codec->EnableInput(false);
+    codec->SetInputGain(gain);
+    codec->EnableInput(true);
+}
