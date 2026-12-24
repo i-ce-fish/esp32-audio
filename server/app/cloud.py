@@ -9,22 +9,35 @@ import websockets
 
 from .storage import require
 
+ASR_URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference/"
+MODEL_URL = "https://wb.api.binyu.org/v1/chat/completions"
+# 与 esp32-photo 共用的百炼业务空间端点和合成模型
+TTS_URL = "wss://ws-ynkv7skybgeptimk.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
+TTS_MODEL = "cosyvoice-v3.5-flash"
+
 
 class Cloud:
     def __init__(self):
         self.key = os.getenv("DASHSCOPE_API_KEY")
         self.enabled = bool(self.key)
+        self.model_key = os.getenv("MODEL_KEY")
+        self.model_url = os.getenv("MODEL_URL") or MODEL_URL
+        self.volume = int(os.getenv("TTS_VOLUME") or 100)
 
-    def headers(self):
-        require(self.enabled, "AI 未配置")
-        return {"Authorization": "Bearer " + self.key}
+    @property
+    def chat_ready(self):
+        return bool(self.model_key)
 
-    async def duplex(self, task, model, params, source):
+    def headers(self, key=None):
+        require(key or self.key, "AI 未配置")
+        return {"Authorization": "Bearer " + (key or self.key)}
+
+    async def duplex(self, url, task, model, params, source):
         tid = uuid.uuid4().hex
         async with (
             asyncio.timeout(65),
             websockets.connect(
-                "wss://dashscope.aliyuncs.com/api-ws/v1/inference/",
+                url,
                 additional_headers=self.headers(),
                 close_timeout=1,
             ) as ws,
@@ -82,6 +95,7 @@ class Cloud:
             [
                 p
                 async for p in self.duplex(
+                    ASR_URL,
                     "asr",
                     os.getenv("ASR_MODEL", "paraformer-realtime-v2"),
                     dict(format="pcm", sample_rate=16000),
@@ -100,12 +114,11 @@ class Cloud:
             format="pcm",
             sample_rate=16000,
             rate=d["rate"],
+            volume=self.volume,
         )
         buf = bytearray()
         total = 0
-        async for chunk in self.duplex(
-            "tts", os.getenv("TTS_MODEL") or "cosyvoice-v2", params, text
-        ):
+        async for chunk in self.duplex(TTS_URL, "tts", TTS_MODEL, params, text):
             total += len(chunk)
             require(total <= 6400000)
             buf.extend(chunk)
@@ -147,18 +160,19 @@ class Cloud:
         body = dict(
             model=d["model"],
             messages=messages,
-            enable_thinking=False,
-            stream=True,
             max_tokens=500,
+            stream=True,
         )
+        if d["model"] == "deepseek-v4.1-flash":
+            body["thinking"] = {"type": "disabled"}
         buf = ""
         seen = False
         async with (
             httpx.AsyncClient(timeout=45) as client,
             client.stream(
                 "POST",
-                "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-                headers=self.headers(),
+                self.model_url,
+                headers=self.headers(self.model_key),
                 json=body,
             ) as r,
         ):

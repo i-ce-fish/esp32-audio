@@ -2,6 +2,7 @@
 
 import json
 
+import httpx
 import pytest
 
 from app import cloud
@@ -43,13 +44,20 @@ class Socket:
 async def test_streaming_provider(monkeypatch):
     monkeypatch.setenv("DASHSCOPE_API_KEY", "unit-test")
     ws = Socket()
-    monkeypatch.setattr(cloud.websockets, "connect", lambda *a, **kw: ws)
+    urls = []
+
+    def connect(url, **kw):
+        urls.append(url)
+        return ws
+
+    monkeypatch.setattr(cloud.websockets, "connect", connect)
     provider = cloud.Cloud()
 
     async def frames():
         yield bytes(640)
 
     assert await provider.recognize(frames()) == "打电话"
+    assert urls[-1] == cloud.ASR_URL
     assert ws.sent[1] == bytes(640)
     assert ws.sent[-1]["header"]["action"] == "finish-task"
     ws.sent.clear()
@@ -57,10 +65,55 @@ async def test_streaming_provider(monkeypatch):
         len(b)
         async for b in provider.speak({"voice": "authorized-test", "rate": 0.8}, "test")
     ] == [16000, 4000]
+    assert urls[-1] == cloud.TTS_URL
+    assert ws.sent[0]["payload"]["model"] == cloud.TTS_MODEL
     assert ws.sent[0]["payload"]["parameters"]["voice"] == "authorized-test"
+    assert ws.sent[0]["payload"]["parameters"]["volume"] == 100
     assert ws.sent[1]["payload"]["input"]["text"] == "test"
     ws.sent.clear()
     with pytest.raises(ValueError):
         async for _ in provider.speak({"voice": "", "rate": 1}, "test"):
             pytest.fail("No voice fallback allowed")
     assert not ws.sent
+
+
+@pytest.mark.asyncio
+async def test_chat_gateway(monkeypatch):
+    monkeypatch.setenv("MODEL_KEY", "unit-test")
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers["authorization"]
+        seen["body"] = json.loads(request.content)
+        lines = "".join(
+            "data: "
+            + json.dumps({"choices": [{"delta": {"content": text}}]})
+            + "\n\n"
+            for text in ("晚安，", "好梦。", "明天见")
+        )
+        return httpx.Response(200, text=lines + "data: [DONE]\n\n")
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        cloud.httpx,
+        "AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
+    )
+    provider = cloud.Cloud()
+    assert provider.chat_ready
+    d = dict(model="deepseek-v4.1-flash", persona="测试", memory="")
+    assert [v async for v in provider.chat(d, "晚安", [])] == ["晚安，好梦。", "明天见"]
+    assert seen["url"] == cloud.MODEL_URL
+    assert seen["auth"] == "Bearer unit-test"
+    assert seen["body"]["model"] == "deepseek-v4.1-flash"
+    assert seen["body"]["stream"] is True
+    assert seen["body"]["thinking"] == {"type": "disabled"}
+    assert "enable_thinking" not in seen["body"]
+
+    monkeypatch.delenv("MODEL_KEY")
+    provider = cloud.Cloud()
+    assert not provider.chat_ready
+    with pytest.raises(ValueError):
+        async for _ in provider.chat(d, "晚安", []):
+            pytest.fail("Chat without a model key must fail")

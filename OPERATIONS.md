@@ -18,8 +18,8 @@
 
 ## VPS
 
-1. 将域名指向 VPS，安全组仅放通 HTTPS/HTTP 及受限 SSH。设置 `server/.env` 中的 AUDIO_DOMAIN，保持默认端口。创建 `server/data/audio`、`server/releases`，数据目录权限 700，配置 600。容器使用宿主挂载，确保有对应读写权限。Caddy 只反代 `/device` WebSocket，不提供音频或管理 API。设备使用 `wss://域名/device` 并校验证书。
-2. `docker compose -f server/compose.yaml config -q` 检查配置，再 `docker compose -f server/compose.yaml up -d --build`。不要扩容副本。管理使用 `ssh -L 8791:127.0.0.1:8791 用户@VPS`，浏览器开本机 8791。保持麦克风页面为 localhost 或 HTTPS。
+1. 将域名指向 VPS，安全组仅放通 HTTPS/HTTP 及受限 SSH。设置 `server/.env` 中的 AUDIO_DOMAIN 和 ADMIN_DOMAIN（两者相同），保持默认端口。创建 `server/data/audio`、`server/releases`，数据目录权限 700，配置 600。容器使用宿主挂载，确保有对应读写权限。Caddy 在该域名上把 `/device` WebSocket 反代到 8790，其余路径反代到管理端口 8791，不提供音频文件。设备使用 `wss://域名/device` 并校验证书。
+2. 在 Casdoor 应用中登记回调地址 `https://ADMIN_DOMAIN/auth/callback`，填写 `CASDOOR_CLIENT_ID`、`CASDOOR_CLIENT_SECRET`，并确认 `CASDOOR_ALLOWED_USER` 是获准的登录名。管理台只接受 Casdoor 登录，其他账号返回 403；管理员密钥已停用。`docker compose -f server/compose.yaml config -q` 检查配置，再 `docker compose -f server/compose.yaml up -d --build`。不要扩容副本。管理页需要 HTTPS 或 localhost 才能录音。
 3. OTA 先在 Client2 上验证，观察至少 24 小时，再手动批准 Client1。核对 `manifest.json` 的角色、协议、上游提交、版本、回滚槽、分区哈希和开发标记。Compose 默认 RELEASE_ONLY=1，将审批过的生产清单保存为 `server/releases/<应用sha256>.json`，应用镜像单独放在短期受限的 HTTPS 下载地址，不允许重定向。只在设备空闲时升级。设备校验镜像摘要与项目名，重启后检查音频和网关健康再确认；失败时依赖有效回退槽。首次安装不能假设存在回退槽。设备密钥轮换须协调服务端和本地 NVS，身份包不得上传至 OTA 站点。
 
 ## 交付验收

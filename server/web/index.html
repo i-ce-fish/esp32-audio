@@ -112,16 +112,12 @@
     strong {
       color: #b86322;
     }
-    #key {
-      width: 300px;
-    }
   </style>
   <header>
     <h1>好好睡觉 <small>设备管理</small></h1>
     <div id="login">
-      <input type="password" id="key" placeholder="管理员密钥" /> <button id="enter">登录</button>
+      <span id="user"></span> <button id="logout" hidden>退出</button>
     </div>
-    <button id="logout" hidden>退出</button>
   </header>
   <p id="error" role="alert"></p>
   <main hidden>
@@ -162,8 +158,7 @@
   <script>
     const $ = (id) => document.getElementById(id),
       main = document.querySelector('main');
-    let token = '',
-      devices = [],
+    let devices = [],
       recording = null,
       pcm = null,
       target = null;
@@ -173,9 +168,12 @@
     async function api(path, p) {
       const r = await fetch('/' + path, {
         method: p ? 'POST' : 'GET',
-        headers: { authorization: 'Bearer ' + token },
         body: JSON.stringify(p),
       });
+      if (r.status === 401) {
+        location.replace('/auth/login');
+        throw Error('请先登录');
+      }
       const data = await r.json();
       if (!r.ok) throw Error(data.error || '请求失败');
       return data;
@@ -202,10 +200,10 @@
       devices = data.devices;
       $('voices').innerHTML = data.voices.map(v => `<option value="${esc(v)}"></option>`).join('');
       main.hidden = false;
-      $('login').hidden = true;
+      $('user').textContent = data.user;
       $('logout').hidden = false;
       $('summary').textContent =
-        `${devices.filter((d) => d.status !== '离线').length} 台在线 · ${data.ai ? '已配置云端密钥' : '尚未配置阿里云密钥'}`;
+        `${devices.filter((d) => d.status !== '离线').length} 台在线 · ${data.llm ? '对话模型已配置' : '对话模型未配置'} · ${data.ai ? '语音识别与合成已配置' : '语音识别与合成未配置'}`;
       $('cards').innerHTML = devices
         .map(
           (d) =>
@@ -252,14 +250,10 @@
         );
       for (const id of opened) if ($(id)) $(id).open = true;
     }
-    $('enter').onclick = async () => {
-      token = $('key').value.trim();
-      await refresh();
-      $('error').textContent = '';
-      $('key').value = '';
-      setInterval(refresh, 5000);
+    $('logout').onclick = async () => {
+      await api('auth/logout', {});
+      location.reload();
     };
-    $('logout').onclick = () => location.reload();
     $('bind').onclick = () => action('bind', { a: $('a').value, b: $('b').value });
     $('add').onclick = async () => {
       const d = await api('register', { role: $('role').value });
@@ -351,5 +345,7 @@
       $('sender').disabled = false;
       $('hint').textContent = '已提交';
     };
+    refresh();
+    setInterval(refresh, 5000);
   </script>
 </html>

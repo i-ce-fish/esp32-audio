@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import hmac
 import json
 import os
 import re
@@ -9,18 +8,20 @@ from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
 
 import anyio
+import httpx
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
+from .auth import COOKIE, SESSION_TTL, Auth, page
 from .cloud import Cloud
 from .hub import IDLE, LABELS, UPDATE, Hub
-from .storage import ROOT, Storage, digest, now, require
+from .storage import ROOT, VOICE, Storage, digest, now, require
 
 
-def create(path, admin, cloud=None):
-    require(admin and len(admin) >= 24, "请配置独立 ADMIN_TOKEN")
+def create(path, auth=None, cloud=None):
+    auth = auth or Auth()
     db = Storage(path)
     hub = Hub(db, cloud or Cloud())
 
@@ -121,17 +122,37 @@ def create(path, admin, cloud=None):
 
     @ui.middleware("http")
     async def protect(request: Request, call_next):
-        if request.url.path != "/" and not hmac.compare_digest(
-            request.headers.get("authorization", "").encode(),
-            ("Bearer " + admin).encode(),
-        ):
-            return JSONResponse({"error": "管理员密钥错误"}, 401)
+        path = request.url.path
+        if not auth.ready:
+            # Keep the device entry alive when the console is not configured yet.
+            if path in ("/", "/auth/login", "/auth/callback"):
+                return HTMLResponse(
+                    page(
+                        "请先配置 ADMIN_DOMAIN（或 CASDOOR_REDIRECT_URI）、"
+                        "CASDOOR_CLIENT_ID 和 CASDOOR_CLIENT_SECRET"
+                    ),
+                    503,
+                )
+            return JSONResponse({"error": "管理台尚未配置 Casdoor 登录"}, 503)
+        if path not in ("/auth/login", "/auth/callback"):
+            if not auth.session(request.cookies.get(COOKIE, "")):
+                if path == "/":
+                    return RedirectResponse("/auth/login", 302)
+                return JSONResponse({"error": "请先登录"}, 401)
+            origin = request.headers.get("origin")
+            if (
+                request.method not in ("GET", "HEAD")
+                and origin
+                and urlsplit(origin).netloc != request.headers.get("host")
+            ):
+                return JSONResponse({"error": "跨站请求被拒绝"}, 403)
         r = await call_next(request)
         r.headers.update(
             {
                 "Cache-Control": "no-store",
                 "X-Frame-Options": "DENY",
                 "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
             }
         )
         return r
@@ -139,6 +160,53 @@ def create(path, admin, cloud=None):
     @ui.get("/")
     def home():
         return FileResponse(ROOT / "web/index.html")
+
+    @ui.get("/auth/login")
+    async def login():
+        try:
+            await auth.discover()
+            return RedirectResponse(auth.begin(), 302)
+        except ValueError as e:
+            return HTMLResponse(page(str(e)), 503)
+        except httpx.HTTPError:
+            return HTMLResponse(page("无法连接 Casdoor"), 502)
+
+    @ui.get("/auth/callback")
+    async def callback(request: Request):
+        q = request.query_params
+        try:
+            require(not q.get("error"), "Casdoor 拒绝了登录请求")
+            await auth.discover()
+            require(
+                q.get("iss", auth.meta["issuer"]) == auth.meta["issuer"],
+                "登录来源不匹配",
+            )
+            user = await auth.exchange(q.get("state", ""), q.get("code", ""))
+        except ValueError as e:
+            return HTMLResponse(page(str(e)), 403)
+        except httpx.HTTPError:
+            return HTMLResponse(page("无法连接 Casdoor"), 502)
+        await db.tx(db.log, None, "管理员登录")
+        r = RedirectResponse("/", 303)
+        r.set_cookie(
+            COOKIE,
+            auth.open_session(user),
+            max_age=SESSION_TTL,
+            httponly=True,
+            secure=auth.secure,
+            samesite="lax",
+            path="/",
+        )
+        return r
+
+    @ui.post("/auth/logout")
+    async def logout(request: Request):
+        auth.close_session(request.cookies.get(COOKIE, ""))
+        r = JSONResponse({"ok": True})
+        r.delete_cookie(
+            COOKIE, path="/", secure=auth.secure, httponly=True, samesite="lax"
+        )
+        return r
 
     def snapshot():
         devices = []
@@ -155,12 +223,12 @@ def create(path, admin, cloud=None):
             )
         return dict(
             ai=hub.ai.cloud.enabled,
+            llm=hub.ai.cloud.chat_ready,
             voices=sorted(
                 {
                     x
                     for x in [
-                        os.getenv("CLONE_VOICE"),
-                        os.getenv("DEFAULT_VOICE") or "longxiaochun_v2",
+                        VOICE,
                         *os.getenv("EXTRA_VOICES", "").split(","),
                         *(d["voice"] for d in devices),
                     ]
@@ -179,8 +247,10 @@ def create(path, admin, cloud=None):
         )
 
     @ui.get("/state")
-    async def state():
-        return await db.tx(snapshot)
+    async def state(request: Request):
+        data = await db.tx(snapshot)
+        data["user"] = auth.session(request.cookies.get(COOKIE, ""))
+        return data
 
     def operation(action, p):
         k = p.get("id")
@@ -297,7 +367,7 @@ def create(path, admin, cloud=None):
 async def main():
     os.umask(0o077)
     load_dotenv(ROOT / ".env")
-    ui, gw = create(ROOT / "data/audio.db", os.getenv("ADMIN_TOKEN"))
+    ui, gw = create(ROOT / "data/audio.db", Auth())
     opts = dict(access_log=False, log_level="info")
     a = uvicorn.Server(
         uvicorn.Config(

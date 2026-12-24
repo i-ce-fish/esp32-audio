@@ -13,6 +13,8 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import create_async_engine
 
 ROOT = Path(__file__).resolve().parents[1]
+# 与 esp32-photo 共用的百炼定制音色，新设备默认使用
+VOICE = "cosyvoice-v3.5-flash-bailian-2ef3c8cc28094612a475b21028b762f7"
 
 
 def now():
@@ -89,17 +91,9 @@ class Storage:
         for role in ["client1", "client2"]:
             if t := os.getenv(role.upper() + "_TOKEN"):
                 self.register(role, t)
-        if v := os.getenv("CLONE_VOICE"):
-            self.write(
-                "update devices set voice=? where role='client1' and voice=''", v
-            )
 
     def register(self, role, t):
-        require(
-            role in ("client1", "client2")
-            and len(t) >= 24
-            and t != os.getenv("ADMIN_TOKEN")
-        )
+        require(role in ("client1", "client2") and len(t) >= 24)
         k = str(uuid.uuid4())
         comp = role == "client1"
         h = digest(t.encode())
@@ -115,10 +109,8 @@ class Storage:
             role + "-" + k[:4],
             "",
             "你是温柔放松的陪伴助手" if comp else "你是简洁可靠的个人助手",
-            os.getenv("MODEL") or "qwen-plus",
-            os.getenv("CLONE_VOICE", "")
-            if comp
-            else os.getenv("DEFAULT_VOICE") or "longxiaochun_v2",
+            os.getenv("MODEL") or "deepseek-v4.1-flash",
+            VOICE,
             "",
             45,
             1,

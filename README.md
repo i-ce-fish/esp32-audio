@@ -17,11 +17,13 @@ python3.12 -m venv .venv
 (cd server && ../.venv/bin/python -m app.main)
 ```
 
-- `server/.env`：ADMIN_TOKEN、CLIENT1_TOKEN、CLIENT2_TOKEN 分别用 `openssl rand -hex 32` 生成，不共享。新安装的设备首次认证后才能绑定。已有系统要沿用原设备令牌和同一时刻的数据库副本。不要把新令牌当旧设备配置，否则会新增身份。Web 新增设备只显示一次令牌，通过 `client/.env` 的 DEVICE_TOKEN 指定；用完清空覆盖项。
-- 管理端只在 [本机 8791](http://127.0.0.1:8791) 开放。Mac 可用 `node --env-file=server/.env -p 'process.env.ADMIN_TOKEN' | pbcopy` 复制管理员令牌。选择两台均已上线过的未绑定设备，点击绑定；解绑立即终止通话并撤回旧关系中的待播留言。管理页还可直接录音、定时发送、取消、查看故事和通话、调音量、模型、人格、记忆、音色和唤醒词。
+- `server/.env`：CLIENT1_TOKEN、CLIENT2_TOKEN 分别用 `openssl rand -hex 32` 生成，不共享。新安装的设备首次认证后才能绑定。已有系统要沿用原设备令牌和同一时刻的数据库副本。不要把新令牌当旧设备配置，否则会新增身份。Web 新增设备只显示一次令牌，通过 `client/.env` 的 DEVICE_TOKEN 指定；用完清空覆盖项。
+- 管理台用 Casdoor 登录，只放行 `CASDOOR_ALLOWED_USER`（默认 libinyu），其他账号一律拒绝，原管理员密钥已停用。在 Casdoor 应用中登记回调地址 `https://ADMIN_DOMAIN/auth/callback`（本机调试可另加 `http://127.0.0.1:8791/auth/callback` 并设置 `CASDOOR_REDIRECT_URI`），填好 `CASDOOR_CLIENT_ID`、`CASDOOR_CLIENT_SECRET`。会话保存在进程内，12 小时后或重启后需重新登录。选择两台均已上线过的未绑定设备，点击绑定；解绑立即终止通话并撤回旧关系中的待播留言。管理页还可直接录音、定时发送、取消、查看故事和通话、调音量、模型、人格、记忆、音色和唤醒词。
+- 管理端默认 [本机 8791](http://127.0.0.1:8791)，公网与设备入口共用 `AUDIO_DOMAIN`（`ADMIN_DOMAIN` 填相同值），Caddy 把 `/device` 之外的路径转给管理台。未配置 Casdoor 登录时管理台返回 503，设备入口照常工作。
 - 设备入口 `/device` 默认 8790，`BIND` 指定监听地址。只允许在可信局域网使用 `DEV_LAN=1` 和 `ws://电脑局域网IP:8790/device`。运行前确认端口和 IP，同一设备只接入一个网关。隔离测试可覆盖 `ADMIN_PORT`、`DEVICE_PORT`，同时调整测试设备 ENDPOINT。
 - 本地开发配置已设为使用现有设备身份、数据库隔离副本和本地 Wi-Fi，管理密钥独立生成。若原服务还在使用，请在正式切换前重新备份并同步增量；本地快照不是实时副本。私密文件不进 Git，其他机器需自行配置。
-- 阿里云中国内地百炼：`DASHSCOPE_API_KEY`、`ASR_MODEL=paraformer-realtime-v2`、`MODEL=qwen-plus`、`TTS_MODEL=cosyvoice-v2`、`CLONE_VOICE` 填已获授权且与模型匹配的赠送者音色 ID；`DEFAULT_VOICE=longxiaochun_v2` 用于个人助手。`EXTRA_VOICES` 为逗号分隔的已有音色 ID。首次部署后按设备在后台修改。没有复刻音色时 Client1 不自动换成陌生音色。未配置云端时仍可用按键通话、按键录留言和 Web 留言。对话发送至云端，通话和原声留言不进入 ASR 或合成器。
+- 助手对话走 `MODEL_URL` 指定的 OpenAI 兼容接口（默认 `https://wb.api.binyu.org/v1/chat/completions`），凭据为 `MODEL_KEY`，默认模型 `MODEL=deepseek-v4.1-flash`（ds4.1），该模型的请求显式关闭思考。`MODEL` 只在设备首次注册时写入数据库，之后按设备在后台修改。
+- 阿里云百炼：`DASHSCOPE_API_KEY` 同时用于语音识别（`ASR_MODEL=paraformer-realtime-v2`，公共端点）和语音合成。合成固定使用 esp32-photo 的业务空间端点、`cosyvoice-v3.5-flash` 和同一个定制音色，两台新设备默认同一音色，之后可按设备在后台修改。`TTS_VOLUME` 为合成音量，`EXTRA_VOICES` 为逗号分隔的已有音色 ID。未配置云端时仍可用按键通话、按键录留言和 Web 留言。对话文本发送至模型接口，通话和原声留言不进入 ASR 或合成器。
 
 ## 客户端
 

@@ -4,9 +4,9 @@ import asyncio
 import base64
 import json
 import os
-import secrets
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -14,9 +14,11 @@ import websockets
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = """from app.main import create
-import os,sys,uvicorn,asyncio,socket
+from app.auth import Auth
+from tests.fake_casdoor import handler
+import httpx,sys,uvicorn,asyncio,socket
 async def launch():
- ui,gw=create(sys.argv[1],os.environ['ADMIN_TOKEN']); sockets=[];servers=[]
+ ui,gw=create(sys.argv[1],Auth(client_id='cid',client_secret='s',redirect_uri='http://127.0.0.1/auth/callback',transport=httpx.MockTransport(handler))); sockets=[];servers=[]
  async with ui.router.lifespan_context(ui):
   for app in [ui,gw]:
    sock=socket.socket();sock.bind(('127.0.0.1',0));sockets.append(sock)
@@ -31,7 +33,6 @@ asyncio.run(launch())"""
 @pytest.mark.parametrize("versions", ["11", "12", "22"])
 async def test_wire(tmp_path, versions):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR")}
-    env["ADMIN_TOKEN"] = secrets.token_hex(32)
     args = [sys.executable, "-c", PY, str(tmp_path / "wire.db")]
     proc = await asyncio.create_subprocess_exec(
         *args, cwd=ROOT, env=env, stdout=asyncio.subprocess.PIPE
@@ -41,9 +42,16 @@ async def test_wire(tmp_path, versions):
             port, wsport = (await proc.stdout.readline()).decode().split()
             async with httpx.AsyncClient(
                 base_url="http://127.0.0.1:" + port,
-                headers={"Authorization": "Bearer " + env["ADMIN_TOKEN"]},
                 trust_env=False,
             ) as api:
+                r = await api.get("/auth/login", follow_redirects=False)
+                state = parse_qs(urlsplit(r.headers["location"]).query)["state"][0]
+                r = await api.get(
+                    "/auth/callback",
+                    params={"code": "ok", "state": state},
+                    follow_redirects=False,
+                )
+                assert r.status_code == 303
 
                 async def post(route, **params):
                     r = await api.post("/" + route, json=params)

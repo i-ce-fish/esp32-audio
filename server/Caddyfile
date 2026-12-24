@@ -1,4 +1,6 @@
+# 设备入口与管理台共用 AUDIO_DOMAIN：/device 走 WebSocket，其余路径走管理台
 {$AUDIO_DOMAIN} {
+    header Strict-Transport-Security "max-age=31536000"
     @device {
         path /device
         header Upgrade websocket
@@ -7,6 +9,6 @@
         reverse_proxy gateway:8790
     }
     handle {
-        respond 404
+        reverse_proxy gateway:8791
     }
 }

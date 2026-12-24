@@ -1,19 +1,25 @@
 import asyncio
+import os
 import sqlite3
 import struct
+from unittest import mock
 
+import httpx
 import pytest
 import pytest_asyncio
 from app.assistant import budget, due_time
+from app.auth import Auth
 from app.hub import CALL, HOLD, IDLE, LISTEN, NOTICE, PLAY, RING, Hub
 from app.main import create
 from app.storage import Storage, now
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from tests.fake_casdoor import finish, make_auth, sign_in, start
 
 
 class Fake:
     enabled = True
+    chat_ready = True
     text = "睡前故事"
     inputs = 0
 
@@ -265,14 +271,12 @@ def test_timers():
         due_time("定时留言")
 
 
-ADMIN = "x" * 32
-
-
 @pytest.fixture
 def api(tmp_path):
-    ui, gw = create(tmp_path / "test.db", ADMIN, Fake())
+    ui, gw = create(tmp_path / "test.db", make_auth(), Fake())
     ui.mount("/ws", gw)
-    with TestClient(ui, headers={"Authorization": "Bearer " + ADMIN}) as c:
+    with TestClient(ui) as c:
+        assert sign_in(c).status_code == 303
         yield c
 
 
@@ -287,7 +291,7 @@ def register(c):
 
 def test_auth(api):
     k, h = register(api)
-    assert api.get("/state", headers=h).status_code == 401
+    assert TestClient(api.app).get("/state", headers=h).status_code == 401
     for override in [
         {"Origin": "x"},
         {"X-Role": "client2"},
@@ -302,6 +306,74 @@ def test_auth(api):
             pass
     with api.websocket_connect("/ws/device", headers=h) as w:
         assert w.receive_json()["volume"] == 45 and w.receive_json()["id"] % 256 == 0
+
+
+def test_casdoor_login(tmp_path):
+    ui, _ = create(tmp_path / "test.db", make_auth())
+    with TestClient(ui) as c:
+        assert c.get("/", follow_redirects=False).status_code == 302
+        assert c.get("/state").status_code == 401
+        assert c.post("/register", json={"role": "client1"}).status_code == 401
+        state = start(c)
+        assert finish(c, "wrong", "ok").status_code == 403
+        assert (
+            c.get(
+                "/auth/callback",
+                params={"code": "ok", "state": state, "iss": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        r = finish(c, state, "other")
+        assert r.status_code == 403 and "libinyu" in r.text and "someone" not in r.text
+        assert c.get("/state").status_code == 401
+        state = start(c)
+        r = finish(c, state)
+        cookie = r.headers["set-cookie"].lower()
+        assert r.status_code == 303 and "httponly" in cookie and "samesite=lax" in cookie
+        assert c.get("/state").json()["user"] == "libinyu"
+        assert c.get("/", follow_redirects=False).status_code == 200
+        assert finish(c, state).status_code == 403
+        assert (
+            c.post(
+                "/register",
+                json={"role": "client1"},
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        assert (
+            c.post(
+                "/register",
+                json={"role": "client1"},
+                headers={"Origin": "http://testserver"},
+            ).status_code
+            == 201
+        )
+        assert c.post("/auth/logout").status_code == 200
+        assert c.get("/state").status_code == 401
+
+
+def test_casdoor_unavailable(tmp_path):
+    def down(request):
+        raise httpx.ConnectError("offline")
+
+    auth = make_auth(transport=httpx.MockTransport(down))
+    ui, _ = create(tmp_path / "test.db", auth)
+    with TestClient(ui) as c:
+        assert c.get("/auth/login", follow_redirects=False).status_code == 502
+
+
+def test_casdoor_unconfigured(tmp_path):
+    with mock.patch.dict(os.environ, {}, clear=True):
+        ui, _ = create(tmp_path / "test.db", Auth())
+    with TestClient(ui) as c:
+        for r in (
+            c.get("/", follow_redirects=False),
+            c.get("/auth/login", follow_redirects=False),
+            c.get("/state"),
+            c.post("/register", json={"role": "client1"}),
+        ):
+            assert r.status_code == 503
 
 
 def test_config(api):
