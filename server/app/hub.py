@@ -1,4 +1,5 @@
 import asyncio
+import math
 import secrets
 import struct
 from dataclasses import dataclass, field
@@ -11,6 +12,19 @@ LABELS = "待机 聆听 通话 录留言 播放 思考 来电 通话重连 提�
 WINDOW = 4  # frames sent ahead of the last acknowledgement
 STALL = 1500  # ms without progress before unconfirmed frames are sent again
 RESENDS = 3  # fruitless resends in a row before the track is left to time out
+
+
+# 与录留言单音一致，16 kHz PCM，首尾各 10 ms 淡入淡出，随后静音 140 ms。
+def message_cue():
+    samples = 2560
+    tone = [
+        int(37 * min(i, samples - 1 - i, 160) * math.sin(math.tau * 800 * i / 16000))
+        for i in range(samples)
+    ]
+    return struct.pack(f"<{samples}h", *tone) + bytes(2240 * 2)
+
+
+MESSAGE_CUE = message_cue()
 
 
 @dataclass(eq=False)
@@ -445,7 +459,7 @@ class Hub:
             ).rowcount
             and b
         ):
-            self.play(s, Track(b, msg=m["id"]))
+            self.play(s, Track(MESSAGE_CUE + b, msg=m["id"]))
 
     async def tick(self, time=None):
         for s, token, m in await self.db.tx(self.scan, time or now()):

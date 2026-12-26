@@ -204,7 +204,9 @@ async def test_notes(room):
     await h.e(b, "ack", seq=1)
     await h.e(b, "ack", seq=1)
     assert b.mode == PLAY
-    await h.e(b, "ack", seq=2)
+    await h.e(b, "ack", seq=3)
+    assert b.mode == PLAY
+    await h.e(b, "ack", seq=5)
     await h.tick(now() + 6000)
     assert b.mode == IDLE
     await db.tx(db.message, b.key, p, 0, ref)

@@ -138,14 +138,18 @@ async def test_message_played_despite_gap(room):
     db = h.db
     await db.tx(db.bind, a.key, b.key)
     p = (await db.tx(db.peer, b.key))[0]
-    n = await db.tx(db.message, b.key, p, 0, db.save(bytes(20 * 3200)))
+    original = b"\x12\x34" * (20 * 1600)
+    n = await db.tx(db.message, b.key, p, 0, db.save(original))
     await h.tick(now() + 1000)
     assert a.mode == PLAY and a.track.msg == n
     t = a.track
-    assert await listen(h, a, t, lose={3}, drop={11}) == (20, 19)
+    assert any(t.data[:5120])
+    assert t.data[5120:9600] == bytes(4480)
+    assert t.data[9600:] == original
+    assert await listen(h, a, t, lose={3}, drop={11}) == (23, 22)
     assert a.mode == PLAY
     await h.tick(now() + STALL + 1)
-    assert await listen(h, a, t, seq=19) == (1, 20)
+    assert await listen(h, a, t, seq=22) == (1, 23)
     assert a.mode == IDLE
     assert (await db.tx(db.one, "select state from messages where id=?", n))[
         "state"

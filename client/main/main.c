@@ -2,6 +2,7 @@
 #include "frame.h"
 #include "discovery.h"
 #include "wake_prompt.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -30,6 +31,7 @@ int encode_call(uint8_t *src, uint8_t *dst, bool reset);
 int decode_call(uint8_t *src, uint32_t n, uint8_t *dst, bool reset);
 static atomic_bool linked, muted, authenticated;
 static atomic_bool prompting;
+static atomic_uint cue_done;
 static TaskHandle_t connection_task;
 static esp_websocket_client_handle_t ws;
 static const esp_afe_sr_iface_t *afe;
@@ -114,16 +116,53 @@ static void play_audio(const void *data, int bytes) {
     play((void *)data, bytes);
     xSemaphoreGive(speaker_mutex);
 }
+static bool cue_active(unsigned id) {
+    return linked && !muted && stream == id;
+}
+
+// 16 kHz，每块 20 ms。两个频率在每块内均为完整周期。
+static bool cue_segment(unsigned id, int hz, int blocks) {
+    int16_t pcm[320] = {0};
+    for (int block = 0; block < blocks; ++block) {
+        if (!cue_active(id))
+            return false;
+        if (hz) {
+            for (int i = 0; i < 320; ++i) {
+                // 首尾各 10 ms 淡入淡出。
+                int gain = 160;
+                if (block == 0 && i < 160) gain = i;
+                if (block == blocks - 1 && i >= 160) gain = 319 - i;
+                pcm[i] = (int16_t)(37.f * gain * sinf(i * (6.2831853f * hz / 16000.f)));
+            }
+        }
+        play(pcm, sizeof pcm);
+    }
+    return true;
+}
+
+static void play_cue(unsigned id) {
+    if ((id & 255) == RING && (!cue_segment(id, 600, 8) || !cue_segment(id, 0, 6)))
+        return;
+    // 末尾静音覆盖 BoxAudioCodec 的 6 × 240 帧输出缓冲（90 ms），留出回采余量。
+    if (cue_segment(id, 800, 8) && cue_segment(id, 0, 7) && cue_active(id))
+        cue_done = id;
+}
+
 static void prompt(void *arg) {
     for (;;) {
         xSemaphoreTake(prompt_ready, portMAX_DELAY);
-        int mode = stream & 255;
-        if (linked && !muted && mode != CALL && mode != RECORD) {
-            xSemaphoreTake(speaker_mutex, portMAX_DELAY);
-            if (linked && !muted && (int)(stream & 255) != CALL && (int)(stream & 255) != RECORD)
+        xSemaphoreTake(speaker_mutex, portMAX_DELAY);
+        unsigned id = stream;
+        int mode = id & 255;
+        if (cue_active(id)) {
+            if (mode == RING || mode == RECORD) {
+                if (cue_done != id)
+                    play_cue(id);
+            } else if (mode != CALL && prompting) {
                 play((void *)wake_prompt_pcm, (int)wake_prompt_pcm_bytes);
-            xSemaphoreGive(speaker_mutex);
+            }
         }
+        xSemaphoreGive(speaker_mutex);
         atomic_store(&prompting, false);
     }
 }
@@ -232,9 +271,10 @@ static void feed(void *arg) {
     assert(buf && p);
     for (;;) {
         unsigned id = stream;
+        bool allow_capture = (id & 255) != RECORD || cue_done == id;
         capture(buf, bytes);
         // MR: take only the microphone channel, before AFE can add a Nyquist tone.
-        if (raw_mic_mode(id) && linked && !muted && id == stream) {
+        if (allow_capture && raw_mic_mode(id) && linked && !muted && id == stream) {
             p->id = id;
             for (int i = 0; i < mic_samples; i++)
                 p->pcm[i] = buf[2 * i];
@@ -464,15 +504,26 @@ static void receive(void *arg, esp_event_base_t base, int32_t event, void *ptr) 
         xQueueReset(output);
         const char *format = cJSON_GetStringValue(cJSON_GetObjectItem(j, "codec"));
         opus_stream = ((id & 255) == CALL && format && !strcmp(format, "opus")) ? id : 0;
+        bool new_cue = id != stream && ((id & 255) == RING || (id & 255) == RECORD);
+        if (new_cue)
+            cue_done = 0;
         stream = id;
         muted = false;
         authenticated = true;
         linked = true;
+        if (new_cue)
+            xSemaphoreGive(prompt_ready);
         ESP_LOGI("ws", "mode=%u %s", id & 255,
                  cJSON_GetStringValue(cJSON_GetObjectItem(j, "reason")) ?: "");
     }
     cJSON_Delete(j);
 }
+static void finish_input(unsigned id) {
+    if ((id & 255) == RECORD && cue_done != id)
+        muted = true;
+    signal_event("finish", id);
+}
+
 static void buttons(void) {
     static int64_t down, click, finish_at;
     static bool consumed, recording, finish_pending;
@@ -484,7 +535,7 @@ static void buttons(void) {
         if (!linked || now >= finish_at)
             finish_pending = false;
         else if (mode == RECORD) {
-            signal_event("finish", id);
+            finish_input(id);
             finish_pending = false;
             click = 0;
         }
@@ -517,7 +568,7 @@ static void buttons(void) {
         if (recording) {
             recording = false;
             if (mode == RECORD) {
-                signal_event("finish", id);
+                finish_input(id);
             } else {
                 finish_pending = true;
                 finish_at = now + 5000;
@@ -532,7 +583,10 @@ static void buttons(void) {
         down = 0;
         consumed = false;
     } else if (click && now - click > 350) {
-        signal_event(mode == RECORD || mode == LISTEN ? "finish" : "listen", id);
+        if (mode == RECORD || mode == LISTEN)
+            finish_input(id);
+        else
+            signal_event("listen", id);
         click = 0;
     }
 }
@@ -635,7 +689,8 @@ void app_main(void) {
     int last = -1;
     unsigned previous = 0, previous_fetch = 0;
     bool valid = false;
-    int64_t changed = 0, health = 0, breath_at = 0;
+    unsigned ringing = 0;
+    int64_t ready_at = 0, health = 0, breath_at = 0;
     // Bedtime: dim warm colours. IDLE/PLAY are halved; THINK/RING breathe slowly.
     const uint32_t colors[] = {0x030202, 0x0e0b06, 0x120e08, 0x161006, 0x080604,
                                0x0c0a08, 0x241c0a, 0x100a04, 0x18140c, 0x1a1408};
@@ -647,15 +702,20 @@ void app_main(void) {
         bool breathing = state == THINK || state == RING;
         if (last != state) {
             last = state;
-            changed = breath_at = now;
+            breath_at = now;
             if (!breathing)
                 light(!online ? 0x1c0a02 : !linked ? 0x160e04 : colors[mode]);
         }
         if (breathing)
             light(scale_rgb(colors[state], breath_level(now - breath_at)));
-        if (mode == RING && now - changed > 1300) {
+        if (state != RING) {
+            ringing = 0;
+        } else if (ringing != id) {
+            ringing = id;
+            ready_at = now + 1300;
+        } else if (now >= ready_at && cue_done == id && cue_active(id)) {
             signal_event("ready", id);
-            changed = now;
+            ready_at = now + 1300;
         }
         if (mode == UPDATE) {
             esp_task_wdt_delete(NULL);

@@ -110,16 +110,24 @@ async def test_wire(tmp_path, versions):
                     snap = await state()
                     assert snap["calls"][0]["ended"]
                     p = snap["devices"][0]["pair"]["id"]
+                    original = b"\x34\x12" * 1600
                     await post(
                         "message",
                         id=a,
                         pair=p,
                         due=0,
-                        audio=base64.b64encode(bytes(3200)).decode(),
+                        audio=base64.b64encode(original).decode(),
                     )
                     play = await mode(y, 4)
-                    assert await y.recv() == play.to_bytes(4, "little") + bytes(3200)
-                    await event(y, play, "ack", seq=1)
+                    played = bytearray()
+                    for seq in range(1, 5):
+                        frame = await asyncio.wait_for(y.recv(), 2)
+                        assert frame[:4] == play.to_bytes(4, "little")
+                        played.extend(frame[4:])
+                        await event(y, play, "ack", seq=seq)
+                    assert any(played[:5120])
+                    assert played[5120:9600] == bytes(4480)
+                    assert played[9600:] == original
                     await mode(y, 0)
                     assert (await state())["messages"][0]["state"] == "played"
                     await post("unbind", id=b)
