@@ -30,3 +30,9 @@ T001 → T002 → T003 → T004 → T005。停服后的身份快照同时满足�
 - MCP 版本切换前的回滚目录为 `/opt/esp32-audio/.rollback-guangzhou.mcp-20261225-063721`，含旧代码、旧数据目录、配置和旧镜像标签 `server-gateway:rollback-mcp-20261225-063721`。
 - 2026-12-24 UTC，语音停止判定与睡前分段预取修正部署到广州。仅替换 `server/app/assistant.py` 并重建网关镜像，现网 `.env` 与 Caddy 配置未变。本地 67 个服务端测试通过；容器运行正常，管理入口 302、未登录状态接口 401，设备 WebSocket 已恢复连接，数据库保持 v4，容器内 Piper 合成 55728 字节 PCM 成功。
 - 本次回滚目录为 `/opt/esp32-audio/.rollback-guangzhou.voice-20261224-230758`，含旧代码、旧数据（停服后复制）、配置和旧镜像标签 `server-gateway:rollback-voice-20261224-230758`。
+- 2026-12-26 UTC，广州网关上线 Client1 科普文稿规则，更新 `assistant.py` 和 `bedtime.py`，数据库仍为 v5。本地 69 项测试通过。公网管理入口、未登录状态接口和未授权设备 WebSocket 分别返回 302、401 和 403。Client1 已重连，Client2 切换前已离线。生产模型文稿通过格式校验，测试中的潮汐主题偏移到潮汐锁定，实机朗读待验证。
+- 本次回滚目录为 `/opt/esp32-audio/.rollback-guangzhou.lecture-20261226-044246.c87BNBMx`，含上线前的两个源文件、SQLite 在线快照和旧镜像标签 `server-gateway:rollback-lecture-20261226-044246`。回滚此版本可沿用 v5 现库。
+- 2026-12-26 05:35 UTC，广州网关上线 Client1 科普请求触发规则，仅更新 `app/assistant.py`。本地 82 项测试及候选镜像 4 项路由检查通过。管理入口、未登录状态接口和未授权设备 WebSocket 分别返回 302、401 和 403。Client1 在启动后 2.5 秒重连，SQLite v6 完整性检查通过，实机朗读待验证。
+- 本次回滚目录为 `/opt/esp32-audio/.rollback-guangzhou.science-20261226-053523.hvcJmSW2`，保留原源文件和镜像标签 `server-gateway:rollback-science-20261226-053523`。回滚可沿用 v6 现库。
+- 2026-12-26 06:03 UTC，广州网关上线科普文稿等级标签缺省修复，仅更新 `app/bedtime.py`。本地 84 项测试通过，线上容器验证三个等级标签均缺失时正文可分段。Client1 已重连，其音色在容器内成功合成 96640 字节 PCM。公网管理入口、未登录状态接口和未授权设备 WebSocket 分别返回 302、401 和 403。实机朗读待验证。
+- 回滚目录 `/opt/esp32-audio/.rollback-guangzhou.levels-20261226-060306.n2U90Ry5` 保留原源文件和镜像标签 `server-gateway:rollback-levels-20261226-060306`。回滚可沿用 v6 现库。

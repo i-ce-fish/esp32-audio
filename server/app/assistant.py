@@ -2,8 +2,21 @@ import asyncio
 import json
 import re
 
-from . import bedtime
+from . import bedtime, interests
 from .storage import now, require
+
+STYLE = re.compile(
+    r"讲法|讲得|讲的[很好不]|讲述方式|好听|表达方式|"
+    r"(?:喜欢|讨厌|不想听).{0,6}(?:语速|声音|音色|口音)"
+)
+SIMILAR_REQUEST = re.compile(
+    r"(?:讲|来|听|换).{0,8}(?:同类|类似|同样主题|同一主题|这种类型)"
+)
+SCIENCE_REQUEST = re.compile(
+    r"^(?:(?:请|可以|能不能|能|帮我|给我|再|我想)\s*)*"
+    r"(?:讲讲?|说说|来|听)(?P<topic>[^。！？!?，,]*?)科普"
+    r"(?:长文|短文|内容|知识)?(?=\s*(?:$|[。！？!?，,]|吧|吗))"
+)
 
 NUM = r"([零一二两三四五六七八九十0-9]+)"
 
@@ -108,15 +121,23 @@ class Assistant:
                 return h.record(s, due_time(text))
         except ValueError as exc:
             return h.notice(s, str(exc))
-        if re.search(
-            "喜欢|不想|不要|别讲|记住|偏好|慢一点|快一点", text
-        ) and not re.search("吗|[?？]", text):
+        d = db.device(k)
+        story_style = (
+            d["role"] == "client1"
+            and (s.story or re.search("刚才|上次|上一篇|这篇|故事", text))
+            and STYLE.search(text)
+        )
+        if (
+            not story_style
+            and re.search("喜欢|不想|不要|别讲|记住|偏好|慢一点|快一点", text)
+            and not re.search("吗|[?？]", text)
+        ):
             db.write(
                 "update devices set memory=substr(memory||char(10)||?,-3000) where id=?",
                 text,
                 k,
             )
-        d = db.device(k)
+            d = db.device(k)
         if d["role"] == "client1":
             result = self.story_command(s, text)
             if result:
@@ -135,49 +156,71 @@ class Assistant:
             )
         return d, history
 
+    def feedback(self, story, code):
+        # 同一篇只保留最强证据。明确喜恶可相互纠正，主动请求优先于换篇。
+        self.db.write(
+            "update stories set feedback=?,feedback_at=? where id=? "
+            "and (abs(feedback) < abs(?) or abs(?)=4 or (feedback=1 and ?=-1))",
+            code,
+            now(),
+            story,
+            code,
+            code,
+            code,
+        )
+
     def story_command(self, s, text):
         db = self.db
-        replay = re.search("重讲|再讲一遍|从头讲|重播|重新播放", text)
+        replay = re.search("重讲|重听|再听一遍|再讲一遍|从头讲|重播|重新播放", text)
         sequel = re.search("续写|续集|下一章|后续故事", text)
         resume = re.search("续讲|继续讲|接着讲|继续播放|接着播|^继续[。！!]*$", text)
         replace = re.search("换一?个|换一?篇|换一?种|换个主题|重新生成|不想听", text)
-        negative = re.search("不喜欢|讨厌|不好听", text)
-        positive = re.search("喜欢|讲得好|好听", text)
-        start = re.search("睡前|故事|哄我睡|陪我睡|哄我入睡", text)
+        style = STYLE.search(text)
+        negative = not style and re.search("不喜欢|讨厌", text)
+        positive = not style and re.search("喜欢", text)
+        similar = SIMILAR_REQUEST.search(text) and not re.search(
+            "不要|别讲|不想|不喜欢", text
+        )
+        science = SCIENCE_REQUEST.match(text)
+        start = science or re.search("睡前|故事|哄我睡|陪我睡|哄我入睡", text)
         retrospective = re.search(
             "刚才|上次|上一[篇段个]|这[篇段个](故事|内容)", text
-        ) and (positive or negative)
-        if not (s.story or replay or sequel or resume or start or retrospective):
+        ) and (positive or negative or style)
+        if not (
+            similar or s.story or replay or sequel or resume or start or retrospective
+        ):
             return
         latest = db.one(
             "select * from stories where device=? and exists(select 1 from parts where story=stories.id) order by id desc limit 1",
             s.key,
         )
-        if (
+        if similar and not (replay or resume or sequel):
+            if not latest:
+                return "没有可参考的故事"
+            meta = json.loads(latest["metadata"] or "{}")
+            names = interests.topics(meta)
+            subject = names[0] if names else latest["topic"]
+            self.feedback(latest["id"], 4 if positive else interests.SIMILAR)
+            text = f"{text}。围绕{subject}选择新的独立问题"
+            replace = False
+        elif (
             not s.story
             and retrospective
             and latest
             and not (replay or sequel or resume or replace)
         ):
-            db.write(
-                "update stories set feedback=? where id=?",
-                -4 if negative else 4,
-                latest["id"],
-            )
+            if style:
+                return "收到"
+            self.feedback(latest["id"], -4 if negative else 4)
             return "记住了"
-        if s.story:
-            if not (replace or replay or sequel or resume) and re.search(
+        if s.story and not similar:
+            if not (science or replace or replay or sequel or resume) and re.search(
                 "为什么|什么|怎么|哪里|谁|吗|[?？]", text
             ):
                 return
             if negative or replace or positive:
                 score = -4 if negative else -1 if replace else 4
-                db.write(
-                    "update stories set feedback=? where id=? and (abs(feedback)<4 or abs(?)=4)",
-                    score,
-                    s.story,
-                    score,
-                )
+                self.feedback(s.story, score)
             if not (replace or negative or replay or sequel or resume):
                 slow = re.search("慢一点|慢点|慢些", text)
                 fast = re.search("快一点|快点|快些", text)
@@ -198,7 +241,7 @@ class Assistant:
                         current["id"] if current else 0,
                     )
                     return "story"
-                if positive:
+                if positive or (style and not re.search("讲讲|我想听|改成", text)):
                     return "story"
                 if not (start or re.search("讲讲|讲一?[个段篇]|我想听|改成", text)):
                     return
@@ -206,6 +249,7 @@ class Assistant:
             if not latest:
                 return "没有可继续的内容"
             if replay and not sequel:
+                self.feedback(latest["id"], interests.REPLAY)
                 db.write(
                     "update parts set done=0,offset=0,pcm=null,audio=null where story=?",
                     latest["id"],
@@ -222,9 +266,9 @@ class Assistant:
                 s.story = latest["id"]
                 return "story"
         specific = re.sub(
-            r"不想听|我不喜欢|我讨厌|这篇|这个|请|帮我|给我|我要|我想听|开启|进入|打开|模式|来|讲|说|听|一?个|一?篇|换|睡前|故事|哄我入睡|哄我睡|陪我睡|不喜欢|分钟|小时|半|的|吧|[零一二两三四五六七八九十0-9\W]",
+            r"再(?=讲|来|听)|换个主题|不想听|我不喜欢|我讨厌|这篇|这个|请|帮我|给我|我要|我想听|开启|进入|打开|模式|来|讲|说|听|一?个|一?篇|换|睡前|故事|哄我入睡|哄我睡|陪我睡|不喜欢|分钟|小时|半|的|吧|[零一二两三四五六七八九十0-9\W]",
             "",
-            text,
+            science.group("topic") if science and not similar else text,
         )
         db.write(
             "delete from stories where device=? and metadata is null and not exists(select 1 from parts where story=stories.id) and elapsed=0",
@@ -300,11 +344,14 @@ class Assistant:
             s.story = None
             self.h.state(s, 0)
             return
-        return story, part, db.device(s.key), left
+        d = db.device(s.key)
+        if not part:
+            d.update(db.story_prompts(s.key) or {})
+        return story, part, d, left
 
     def history(self, story):
         rows = self.db.rows(
-            "select metadata,vector,explored,feedback,review from stories where device=? and metadata is not null order by id desc",
+            "select metadata,vector,explored,feedback,created,feedback_at from stories where device=? and metadata is not null order by id desc",
             story["device"],
         )
         previous = ""
@@ -388,7 +435,9 @@ class Assistant:
                         )
                     except ValueError:
                         s.story = None
-                        return await self.db.tx(self.h.notice, s, "未生成合适的睡前内容")
+                        return await self.db.tx(
+                            self.h.notice, s, "未生成合适的睡前内容"
+                        )
                     await self.db.tx(self.publish, story, draft)
                     continue
                 upcoming, prefetched = prefetched, None
@@ -444,7 +493,8 @@ class Assistant:
     def complete(self, story, part):
         self.db.write("update parts set done=1,pcm=null,audio=null where id=?", part)
         self.db.write(
-            "update stories set feedback=1 where id=? and feedback=0 and interacted=0 and not exists(select 1 from parts where story=? and done=0)",
+            "update stories set feedback=1,feedback_at=? where id=? and feedback=0 and interacted=0 and not exists(select 1 from parts where story=? and done=0)",
+            now(),
             story,
             story,
         )

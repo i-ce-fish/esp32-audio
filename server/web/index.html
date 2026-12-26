@@ -105,6 +105,40 @@
       border: 0;
       border-radius: 16px;
     }
+    #story-editor {
+      width: min(840px, calc(100% - 24px));
+      max-height: 94dvh;
+      padding: clamp(16px, 4vw, 28px);
+      color: inherit;
+    }
+    #story-editor::backdrop {
+      background: rgb(23 54 47 / 45%);
+    }
+    #story-editor fieldset {
+      margin: 0;
+      padding: 0;
+      border: 0;
+      min-width: 0;
+    }
+    #story-editor textarea {
+      min-height: 140px;
+      height: min(44dvh, 440px);
+      resize: vertical;
+      overflow-wrap: anywhere;
+      line-height: 1.65;
+    }
+    #story-editor .prompt-tools {
+      justify-content: space-between;
+      margin: 10px 0 16px;
+    }
+    #story-status {
+      display: block;
+      margin-top: 12px;
+    }
+    #story-status[data-error='true'],
+    #story-count[data-error='true'] {
+      color: #a24324;
+    }
     #history section {
       max-height: 390px;
       overflow: auto;
@@ -159,6 +193,35 @@
       <button>保存</button> <button class="alt" type="button" id="cancel">取消</button>
     </form>
   </dialog>
+  <dialog id="story-editor" aria-labelledby="story-editor-title">
+    <form id="story-form">
+      <h2 id="story-editor-title">故事提示词</h2>
+      <p id="story-hint">留空使用内置提示词。保存后，下次生成新故事时生效。</p>
+      <fieldset>
+        <div class="row" role="group" aria-label="编辑阶段">
+          <button type="button" data-prompt="pitch_prompt" aria-pressed="true">选题</button>
+          <button type="button" data-prompt="write_prompt" aria-pressed="false" class="alt">文稿</button>
+        </div>
+        <div id="pitch_prompt-panel">
+          <label for="pitch_prompt">选题提示词</label>
+          <textarea id="pitch_prompt" name="pitch_prompt" aria-describedby="story-hint story-count"></textarea>
+        </div>
+        <div id="write_prompt-panel" hidden>
+          <label for="write_prompt">文稿提示词</label>
+          <textarea id="write_prompt" name="write_prompt" aria-describedby="story-hint story-count"></textarea>
+        </div>
+        <div class="row prompt-tools">
+          <small id="story-count"></small>
+          <button type="button" class="alt" id="story-reset">恢复当前项默认</button>
+        </div>
+        <div class="row">
+          <button id="story-save">保存</button>
+          <button type="button" class="alt" id="story-close">关闭</button>
+        </div>
+      </fieldset>
+      <small id="story-status" role="status" hidden></small>
+    </form>
+  </dialog>
   <script>
     const $ = (id) => document.getElementById(id),
       main = document.querySelector('main');
@@ -211,7 +274,7 @@
       $('cards').innerHTML = devices
         .map(
           (d) =>
-            `<article><h3>${name(d.id)} · ${d.status}</h3><small>${d.role} ${d.protocol ? `· 协议 v${d.protocol}` : ''} / ${esc(d.version || '等待首次连接')}<br>${d.id}</small><p>${esc(d.model)} · ${esc(d.voice) || '<strong>未设置音色</strong>'}<br>联系人：${d.pair ? name(d.pair.a === d.id ? d.pair.b : d.pair.a) : '未绑定'}</p><div class="row"><button onclick="edit('${d.id}')">设置</button><button class="alt" onclick="ota('${d.id}')">升级</button>${d.pair ? `<button class="alt" onclick="unbind('${d.id}')">解绑</button>` : ''}${d.manual ? `<button class="danger" onclick="remove('${d.id}')">删除</button>` : ''}</div></article>`,
+            `<article><h3>${name(d.id)} · ${d.status}</h3><small>${d.role} ${d.protocol ? `· 协议 v${d.protocol}` : ''} / ${esc(d.version || '等待首次连接')}<br>${d.id}</small><p>${esc(d.model)} · ${esc(d.voice) || '<strong>未设置音色</strong>'}<br>联系人：${d.pair ? name(d.pair.a === d.id ? d.pair.b : d.pair.a) : '未绑定'}</p><div class="row"><button onclick="edit('${d.id}')">设置</button>${d.role === 'client1' ? `<button class="alt" onclick="editStory('${d.id}')">故事提示词</button>` : ''}<button class="alt" onclick="ota('${d.id}')">升级</button>${d.pair ? `<button class="alt" onclick="unbind('${d.id}')">解绑</button>` : ''}${d.manual ? `<button class="danger" onclick="remove('${d.id}')">删除</button>` : ''}</div></article>`,
         )
         .join('');
       for (const id of ['a', 'b'])
@@ -310,6 +373,92 @@
         await action('config', { ...p, id, rate: +p.rate, volume: +p.volume, wake: +p.wake });
         $('editor').close();
       };
+    }
+    async function editStory(id) {
+      const dialog = $('story-editor');
+      const { values, defaults, limit } = await api('story-prompts/' + id);
+      if (dialog.open) return;
+      const form = $('story-form'),
+        fieldset = form.querySelector('fieldset'),
+        tabs = [...form.querySelectorAll('[data-prompt]')],
+        fields = tabs.map((tab) => tab.dataset.prompt);
+      let active = fields[0];
+      for (const key of fields) $(key).value = values[key] ?? defaults[key];
+      const read = () => Object.fromEntries(fields.map((key) => [key, $(key).value]));
+      let saved = read();
+
+      function status(message, error = false) {
+        const el = $('story-status');
+        el.textContent = message;
+        el.hidden = !message;
+        el.dataset.error = error;
+      }
+      function updateCount() {
+        const lengths = fields.map((key) => Array.from($(key).value).length);
+        const length = lengths[fields.indexOf(active)];
+        $('story-count').textContent = `${length.toLocaleString()} / ${limit.toLocaleString()} 字符`;
+        $('story-count').dataset.error = length > limit;
+        const tooLong = fields.filter((_, i) => lengths[i] > limit);
+        $('story-save').disabled = tooLong.length > 0;
+        return tooLong;
+      }
+      function select(key) {
+        active = key;
+        for (const tab of tabs) {
+          const selected = tab.dataset.prompt === key;
+          tab.setAttribute('aria-pressed', selected);
+          tab.classList.toggle('alt', !selected);
+          $(tab.dataset.prompt + '-panel').hidden = !selected;
+        }
+        updateCount();
+      }
+      function canClose() {
+        if (fieldset.disabled) return false;
+        const dirty = fields.some((key) => $(key).value !== saved[key]);
+        return !dirty || confirm('提示词尚未保存，放弃本次修改？');
+      }
+
+      $('story-editor-title').textContent =
+        `${devices.find((d) => d.id === id)?.name ?? 'Client1'} · 故事提示词`;
+      for (const tab of tabs) tab.onclick = () => select(tab.dataset.prompt);
+      form.oninput = () => {
+        const tooLong = updateCount();
+        status(tooLong.map((key) => key === 'pitch_prompt' ? '选题提示词超出长度限制' : '文稿提示词超出长度限制').join('，'), true);
+      };
+      $('story-reset').onclick = () => {
+        $(active).value = defaults[active];
+        form.oninput();
+        $(active).focus();
+      };
+      $('story-close').onclick = () => {
+        if (canClose()) dialog.close();
+      };
+      dialog.oncancel = (e) => {
+        if (!canClose()) e.preventDefault();
+      };
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        if (fieldset.disabled || updateCount().length) return;
+        const prompts = read();
+        fieldset.disabled = true;
+        status('正在保存…');
+        try {
+          await api('story-prompts', { id, ...prompts });
+          for (const key of fields) {
+            if (!prompts[key].trim()) $(key).value = defaults[key];
+          }
+          saved = read();
+          updateCount();
+          status('已保存，下次生成新故事时生效。');
+        } catch (error) {
+          status(error.message, true);
+        } finally {
+          fieldset.disabled = false;
+        }
+      };
+      status('');
+      select(active);
+      dialog.showModal();
     }
     $('rec').onclick = async () => {
       if (recording) {

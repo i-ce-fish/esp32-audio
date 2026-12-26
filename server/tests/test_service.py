@@ -43,7 +43,7 @@ class Fake:
                     dict(
                         title=title,
                         summary=title,
-                        category=context["方向"],
+                        category="自然" if context["方向"] == "按用户指定主题" else context["方向"],
                         subcategory="夜晚",
                     )
                 ]
@@ -458,6 +458,34 @@ def test_config(api):
     devices = api.get("/state").json()["devices"]
     assert sum(x["model"] == "test" for x in devices) == 1
     assert next(x for x in devices if x["id"] == k)["wake"] == 4
+
+
+def test_story_prompt_config(api):
+    first, _ = register(api)
+    other, _ = register(api)
+    client2, _ = register(api, "client2")
+    path = f"/story-prompts/{first}"
+    initial = api.get(path).json()
+    assert initial["values"] == dict(pitch_prompt=None, write_prompt=None)
+    assert all(initial["defaults"].values())
+    assert TestClient(api.app).get(path).status_code == 401
+    assert api.get(f"/story-prompts/{client2}").status_code == 404
+
+    pitch = "第一段\n\n" + "🌙" * 4000 + "\n  最后一段  "
+    prompts = dict(id=first, pitch_prompt=pitch, write_prompt="用自然口语。")
+    assert TestClient(api.app).post("/story-prompts", json=prompts).status_code == 401
+    assert api.post("/story-prompts", json=prompts).status_code == 200
+    saved = api.get(path).json()["values"]
+    assert saved == dict(pitch_prompt=pitch, write_prompt="用自然口语。")
+    assert api.get(f"/story-prompts/{other}").json()["values"] == initial["values"]
+    for bad in (dict(id=client2), dict(write_prompt=42), dict(write_prompt="甲" * 12001)):
+        assert api.post("/story-prompts", json=prompts | bad).status_code == 400
+    assert api.get(path).json()["values"] == saved
+    reset = prompts | dict(
+        pitch_prompt=" \n", write_prompt=initial["defaults"]["write_prompt"]
+    )
+    assert api.post("/story-prompts", json=reset).status_code == 200
+    assert api.get(path).json() == initial
 
 
 def test_wake_defaults(api):

@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
+from . import bedtime
 from .auth import COOKIE, SESSION_TTL, Auth, page
 from .cloud import Cloud
 from .hub import IDLE, LABELS, UPDATE, Hub
@@ -257,6 +258,19 @@ def create(path, auth=None, cloud=None):
         data["user"] = auth.session(request.cookies.get(COOKIE, ""))
         return data
 
+    @ui.get("/story-prompts/{device_id}")
+    async def story_prompts(device_id: str):
+        values = await db.tx(db.story_prompts, device_id)
+        if values is None:
+            return JSONResponse({"error": "请选择一台 Client1 设备"}, 404)
+        return dict(
+            values=values,
+            defaults=dict(
+                pitch_prompt=bedtime.DEFAULT_PITCH, write_prompt=bedtime.DEFAULT_WRITE
+            ),
+            limit=bedtime.PROMPT_LIMIT,
+        )
+
     def operation(action, p):
         k = p.get("id")
         if action == "register":
@@ -299,6 +313,29 @@ def create(path, auth=None, cloud=None):
             )
             hub.config(k)
             db.log(k, "更新配置")
+        elif action == "story-prompts":
+            require(db.story_prompts(k) is not None, "请选择一台 Client1 设备")
+            prompts = [p.get("pitch_prompt"), p.get("write_prompt")]
+            require(
+                all(
+                    isinstance(x, str) and len(x) <= bedtime.PROMPT_LIMIT
+                    for x in prompts
+                ),
+                f"选题和文稿提示词均须为文本，每项最多 {bedtime.PROMPT_LIMIT:,} 字符",
+            )
+            pitch, write = (
+                value if value.strip() and value != default else None
+                for value, default in zip(
+                    prompts, (bedtime.DEFAULT_PITCH, bedtime.DEFAULT_WRITE)
+                )
+            )
+            db.write(
+                "update devices set pitch_prompt=?,write_prompt=? where id=?",
+                pitch,
+                write,
+                k,
+            )
+            db.log(k, "更新故事提示词")
         elif action == "ota":
             s = hub.users.get(k)
             url = p["url"]
@@ -366,7 +403,7 @@ def create(path, auth=None, cloud=None):
             return JSONResponse(
                 {
                     "error": str(e)
-                    if action == "delete"
+                    if action in ("delete", "story-prompts")
                     else "请求参数无效、设备忙或绑定已变更"
                 },
                 400,

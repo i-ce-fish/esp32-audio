@@ -104,7 +104,7 @@ class Storage:
             require(r["role"] == role)
             return r["id"]
         self.write(
-            "insert into devices values(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "insert into devices(id,credential,role,name,version,persona,model,voice,memory,volume,wake,rate) values(?,?,?,?,?,?,?,?,?,?,?,?)",
             k,
             h,
             role,
@@ -123,6 +123,12 @@ class Storage:
     def device(self, k):
         return self.one(
             "select id,role,name,version,persona,model,voice,memory,volume,wake,rate from devices where id=?",
+            k,
+        )
+
+    def story_prompts(self, k):
+        return self.one(
+            "select pitch_prompt,write_prompt from devices where id=? and role='client1'",
             k,
         )
 
