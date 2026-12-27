@@ -1,8 +1,7 @@
-"""Casdoor OIDC sign-in for the admin console; only one configured user is allowed."""
+"""Casdoor OIDC sign-in for the admin console with a username allowlist."""
 
 import base64
 import hashlib
-import hmac
 import html
 import os
 import secrets
@@ -59,10 +58,13 @@ class Auth:
         ).rstrip("/")
         self.client_id = client_id or os.getenv("CASDOOR_CLIENT_ID") or ""
         self.client_secret = client_secret or os.getenv("CASDOOR_CLIENT_SECRET") or ""
-        self.allowed = (
+        configured_users = (
             os.getenv("CASDOOR_ALLOWED_USER", "libinyu")
             if allowed_user is None
             else allowed_user
+        )
+        self.allowed = frozenset(
+            name for name in map(str.strip, configured_users.split(",")) if name
         )
         domain = os.getenv("ADMIN_DOMAIN", "")
         self.redirect = (
@@ -168,18 +170,12 @@ class Auth:
         return self.identify(claims)
 
     def identify(self, claims):
-        """Casdoor reports the login name in preferred_username and name."""
-        names = [claims.get(k) for k in ("preferred_username", "name")]
+        username = claims.get("preferred_username")
         require(
-            self.allowed
-            and any(
-                isinstance(n, str)
-                and hmac.compare_digest(n.encode(), self.allowed.encode())
-                for n in names
-            ),
-            "仅授权 " + (self.allowed or "指定用户") + " 登录",
+            isinstance(username, str) and username in self.allowed,
+            "仅授权 " + ("、".join(sorted(self.allowed)) or "指定用户") + " 登录",
         )
-        return self.allowed
+        return username
 
     def open_session(self, user):
         now = time.time()

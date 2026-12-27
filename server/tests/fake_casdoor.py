@@ -7,7 +7,7 @@ import httpx
 from app.auth import Auth
 
 ISSUER = "https://login.binyu.org"
-USERS = {"ok": "libinyu", "other": "someone"}
+USERS = {"ok": "libinyu", "nana": "nana", "other": "someone"}
 
 
 def handler(request):
@@ -35,7 +35,9 @@ def handler(request):
         return httpx.Response(
             200,
             json=dict(
-                sub="1", name=user, preferred_username=user, displayName=user.title()
+                sub=f"id-{user}",
+                name="nana" if user == "someone" else user.title(),
+                preferred_username=user,
             ),
         )
     return httpx.Response(404)

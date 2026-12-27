@@ -427,6 +427,25 @@ def test_casdoor_login(tmp_path):
         assert c.get("/state").status_code == 401
 
 
+def test_casdoor_allowlist(tmp_path, monkeypatch):
+    monkeypatch.setenv("CASDOOR_ALLOWED_USER", "libinyu, nana, ")
+    auth = make_auth()
+    ui, _ = create(tmp_path / "test.db", auth)
+    with TestClient(ui) as c:
+        assert sign_in(c, "other").status_code == 403
+        assert c.get("/state").status_code == 401
+        for code, user in (("ok", "libinyu"), ("nana", "nana")):
+            assert sign_in(c, code).status_code == 303
+            assert c.get("/state").json()["user"] == user
+            assert c.post("/auth/logout").status_code == 200
+    with pytest.raises(ValueError):
+        auth.identify({"name": "nana"})
+
+    monkeypatch.setenv("CASDOOR_ALLOWED_USER", " , ")
+    with pytest.raises(ValueError):
+        make_auth().identify({"preferred_username": "nana"})
+
+
 def test_casdoor_unavailable(tmp_path):
     def down(request):
         raise httpx.ConnectError("offline")
