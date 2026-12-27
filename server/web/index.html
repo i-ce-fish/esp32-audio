@@ -295,10 +295,6 @@
             (c) =>
               `<p>${date(c.started)} · ${name(c.caller)} → ${name(c.callee)} · ${c.ended ? Math.floor((c.ended - c.started) / 1000) + ' 秒' : '进行中'}</p>`,
           ),
-        ) +
-        section(
-          '运行日志',
-          data.logs.map((l) => `<p>${date(l.at)} · ${name(l.device)} · ${esc(l.event)}</p>`),
         );
     }
     $('logout').onclick = async () => {
