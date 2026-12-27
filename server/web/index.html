@@ -80,10 +80,6 @@
       display: block;
       width: 100%;
     }
-    summary {
-      cursor: pointer;
-      font-weight: 600;
-    }
     #cards {
       display: grid;
       gap: 16px;
@@ -95,9 +91,6 @@
     p {
       overflow-wrap: anywhere;
       white-space: pre-wrap;
-    }
-    details {
-      margin: 12px 0;
     }
     dialog {
       width: 500px;
@@ -288,20 +281,12 @@
       );
       const section = (title, rows) =>
         `<section><h3>${title}</h3>${rows.join('') || '<small>暂无记录</small>'}</section>`;
-      const opened = [...document.querySelectorAll('details[open]')].map((e) => e.id);
       $('history').innerHTML =
         section(
           '留言',
           data.messages.map(
             (m) =>
               `<p>${date(m.due)} · ${name(m.sender)} → ${name(m.recipient)} · ${{ pending: '待播', playing: '播放中', played: '已播放', cancelled: '已取消', revoked: '已撤回', interrupted: '被打断', unknown: '未确认', failed: '音频不可用' }[m.state]} ${m.state === 'pending' ? `<button onclick="action('cancel',{sender:'${m.sender}',id:${m.id}})">取消发送</button>` : ''}</p>`,
-          ),
-        ) +
-        section(
-          '睡前回顾',
-          data.stories.map(
-            (s) =>
-              `<details id="story${s.id}"><summary>${name(s.device)} · ${date(s.created)} · ${Math.floor(s.elapsed / 1000)} / ${Math.ceil(s.budget / 1000)} 秒</summary><p>${esc(s.topic)}\n${esc(s.body)}</p></details>`,
           ),
         ) +
         section(
@@ -315,7 +300,6 @@
           '运行日志',
           data.logs.map((l) => `<p>${date(l.at)} · ${name(l.device)} · ${esc(l.event)}</p>`),
         );
-      for (const id of opened) if ($(id)) $(id).open = true;
     }
     $('logout').onclick = async () => {
       await api('auth/logout', {});
